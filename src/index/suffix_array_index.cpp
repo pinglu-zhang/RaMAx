@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -98,6 +99,27 @@ static_assert(chooseAccurateSearchAdvance(10001, 1, 0) == 1);
 constexpr uint_t kSaPrefixLength = 8;
 constexpr size_t kSaPrefixCount = 1ULL << (2 * kSaPrefixLength);
 
+constexpr uint_t kFilterSeedLength = 16;
+
+// Bits 1 and 2 distinguish all four upper-case DNA bases. Noncanonical
+// reference bytes can set extra bits but cannot remove a canonical seed.
+uint32_t seedHash(const char* bases) noexcept {
+#if defined(__SSE2__)
+    const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bases));
+    const uint32_t low = static_cast<uint32_t>(_mm_movemask_epi8(_mm_slli_epi16(bytes, 6)));
+    const uint32_t high = static_cast<uint32_t>(_mm_movemask_epi8(_mm_slli_epi16(bytes, 5)));
+#else
+    uint32_t low = 0;
+    uint32_t high = 0;
+    for (unsigned i = 0; i < kFilterSeedLength; ++i) {
+        const auto base = static_cast<unsigned char>(bases[i]);
+        low |= ((base >> 1) & 1U) << i;
+        high |= ((base >> 2) & 1U) << i;
+    }
+#endif
+    return (low | (high << 16)) * uint32_t{0x9e3779b1};
+}
+
 bool encodeSaPrefix(const char* sequence, uint_t length, size_t& code) {
     if (length < kSaPrefixLength) return false;
     code = 0;
@@ -122,28 +144,38 @@ template<class Coordinate>
 double buildCompleteLcp(const std::string& text,
     const RaMAxSuffixDetail::UninitializedBuffer<Coordinate>& suffix_array,
     const RaMAxSuffixDetail::UninitializedBuffer<Coordinate>& inverse_suffix_array,
-    RaMAxSuffixDetail::UninitializedBuffer<Coordinate>& lcp) {
+    RaMAxSuffixDetail::UninitializedBuffer<Coordinate>& lcp,
+    uint_t thread_count) {
     const auto begin = std::chrono::steady_clock::now();
-    uint64_t common = 0;
-    for (uint64_t suffix = 0; suffix < suffix_array.size(); ++suffix) {
-        const uint64_t row = inverse_suffix_array[static_cast<size_t>(suffix)];
-        if (row == 0) {
-            lcp[0] = 0;
-            common = 0;
-            continue;
+    const uint64_t useful_workers = std::max<uint64_t>(1, suffix_array.size() / (1U << 18));
+    const int workers = static_cast<int>(std::min<uint64_t>(thread_count, useful_workers));
+    // Static scheduling without a chunk size assigns each worker one
+    // contiguous text range. Zero is a valid Kasai lower bound at its first
+    // position. ISA is a permutation, so each output row has only one writer.
+#pragma omp parallel if(workers > 1) num_threads(workers)
+    {
+        uint64_t common = 0;
+#pragma omp for schedule(static)
+        for (uint64_t suffix = 0; suffix < suffix_array.size(); ++suffix) {
+            const uint64_t row = inverse_suffix_array[static_cast<size_t>(suffix)];
+            if (row == 0) {
+                lcp[0] = 0;
+                common = 0;
+                continue;
+            }
+            const uint64_t previous = suffix_array[static_cast<size_t>(row - 1)];
+            if (suffix + common < text.size() && previous + common < text.size()) {
+                const size_t remaining = static_cast<size_t>(std::min<uint64_t>(
+                    text.size() - suffix - common,
+                    text.size() - previous - common));
+                common += longestCommonPrefixBytes(
+                    reinterpret_cast<const uint8_t*>(text.data()) + suffix + common,
+                    reinterpret_cast<const uint8_t*>(text.data()) + previous + common,
+                    remaining);
+            }
+            lcp[static_cast<size_t>(row)] = static_cast<Coordinate>(common);
+            if (common > 0) --common;
         }
-        const uint64_t previous = suffix_array[static_cast<size_t>(row - 1)];
-        if (suffix + common < text.size() && previous + common < text.size()) {
-            const size_t remaining = static_cast<size_t>(std::min<uint64_t>(
-                text.size() - suffix - common,
-                text.size() - previous - common));
-            common += longestCommonPrefixBytes(
-                reinterpret_cast<const uint8_t*>(text.data()) + suffix + common,
-                reinterpret_cast<const uint8_t*>(text.data()) + previous + common,
-                remaining);
-        }
-        lcp[static_cast<size_t>(row)] = static_cast<Coordinate>(common);
-        if (common > 0) --common;
     }
     return std::chrono::duration<double>(
         std::chrono::steady_clock::now() - begin).count();
@@ -544,7 +576,7 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
             std::chrono::steady_clock::now() - isa_begin).count();
         if (!use_caps_builder) {
             lcp_seconds = buildCompleteLcp(reverse_text, suffix_array_64,
-                inverse_suffix_array_64, lcp_64);
+                inverse_suffix_array_64, lcp_64, requested_threads);
         }
     } else {
         if (use_caps_builder) {
@@ -572,7 +604,7 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
             std::chrono::steady_clock::now() - isa_begin).count();
         if (!use_caps_builder) {
             lcp_seconds = buildCompleteLcp(reverse_text, suffix_array_32,
-                inverse_suffix_array_32, lcp_32);
+                inverse_suffix_array_32, lcp_32, requested_threads);
         }
     }
     if (invalid_suffix.load(std::memory_order_relaxed) ||
@@ -583,6 +615,7 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
 
     const auto prefix_begin = std::chrono::steady_clock::now();
     buildPrefixDirectory(requested_threads);
+    buildSeedFilter(requested_threads);
     const double prefix_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - prefix_begin).count();
     const double total_seconds = std::chrono::duration<double>(
@@ -648,6 +681,34 @@ bool Suffix_Array_Index::isExcludedReversePosition(
 
 bool Suffix_Array_Index::isExcludedRow(uint64_t row) const noexcept {
     return isExcludedReversePosition(suffixAt(row));
+}
+
+void Suffix_Array_Index::buildSeedFilter(uint_t thread_count) {
+    seed_filter.clear();
+    if (reverse_text.size() < (1U << 15)) return;
+
+    // Up to one byte per reference symbol, capped at the full 16-mer
+    // universe (512 MiB). Smaller tables may collide, which only costs a
+    // normal suffix-array lookup. All positions are inserted, on every build.
+    const uint64_t symbols = std::min<uint64_t>(reverse_text.size(), uint64_t{1} << 29);
+    const unsigned bits = static_cast<unsigned>(std::bit_width(symbols * 8) - 1);
+    seed_hash_shift = 32 - bits;
+    seed_filter.assign((uint64_t{1} << bits) / 64, 0);
+    const auto count = static_cast<long long>(reverse_text.size() - kFilterSeedLength + 1);
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(thread_count))
+    for (long long pos = 0; pos < count; ++pos) {
+        const uint32_t bit = seedHash(reverse_text.data() + pos) >> seed_hash_shift;
+        const uint64_t mask = uint64_t{1} << (bit % 64);
+        std::atomic_ref<uint64_t> word(seed_filter[bit / 64]);
+        if ((word.load(std::memory_order_relaxed) & mask) == 0) {
+            word.fetch_or(mask, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool Suffix_Array_Index::mayContainSeed(const char* query) const noexcept {
+    const uint32_t bit = seedHash(query) >> seed_hash_shift;
+    return (seed_filter[bit / 64] & (uint64_t{1} << (bit % 64))) != 0;
 }
 
 void Suffix_Array_Index::buildPrefixDirectory(uint_t thread_count) {
@@ -933,6 +994,12 @@ uint_t Suffix_Array_Index::findSubSeqAnchorsWithCursor(const char* query,
         }
     }
     if (cursor != nullptr) *cursor = SearchCursor{};
+
+    if (known_depth < kFilterSeedLength && min_anchor_length >= kFilterSeedLength &&
+        !seed_filter.empty() &&
+        (query_length < kFilterSeedLength || !mayContainSeed(query))) {
+        return 1;
+    }
 
     if (known_depth == 0 && min_anchor_length >= kSaPrefixLength) {
         size_t prefix_code = 0;

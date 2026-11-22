@@ -172,6 +172,8 @@ private:
     SAInterval suffixLinkInterval(SAInterval previous, uint_t depth,
         uint_t shift) const;
     void buildPrefixDirectory(uint_t thread_count);
+    void buildSeedFilter(uint_t thread_count);
+    bool mayContainSeed(const char* query) const noexcept;
 
     uint64_t suffixAt(uint64_t row) const noexcept;
     uint64_t inverseAt(uint64_t position) const noexcept;
@@ -199,6 +201,8 @@ private:
     uint_t total_size{0};
     std::vector<uint64_t> excluded_reverse_positions;
     std::vector<SAInterval> prefix_directory;
+    std::vector<uint64_t> seed_filter;
+    unsigned seed_hash_shift{0};
 };
 
 #endif
