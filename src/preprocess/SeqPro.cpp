@@ -508,6 +508,7 @@ void SequenceIndex::addSequence(const SequenceInfo &info) {
   }
 
   sequences_.push_back(info);
+  ids_match_slots_ = ids_match_slots_ && info.id == sequences_.size() - 1;
   name_to_id_[info.name] = info.id;
 }
 
@@ -520,6 +521,9 @@ const SequenceInfo *SequenceIndex::getSequenceInfo(const std::string &name) cons
 }
 
 const SequenceInfo *SequenceIndex::getSequenceInfo(SequenceId id) const {
+  if (ids_match_slots_) {
+    return id < sequences_.size() ? &sequences_[id] : nullptr;
+  }
   for (const auto &seq : sequences_) {
     if (seq.id == id) {
       return &seq;
@@ -543,6 +547,7 @@ std::vector<std::string> SequenceIndex::getSequenceNames() const {
 }
 
 void SequenceIndex::clear() {
+  ids_match_slots_ = true;
   sequences_.clear();
   name_to_id_.clear();
 }

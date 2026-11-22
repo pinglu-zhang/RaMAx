@@ -180,10 +180,25 @@ public:
   void clear();
 
   template <class Archive> void serialize(Archive &ar) {
+    if constexpr (Archive::is_loading::value) {
+      // Preserve lookup by first matching ID even if a partial load throws.
+      ids_match_slots_ = false;
+    }
     ar(sequences_, name_to_id_);
+    if constexpr (Archive::is_loading::value) {
+      for (size_t slot = 0; slot < sequences_.size(); ++slot) {
+        if (sequences_[slot].id != slot) {
+          return;
+        }
+      }
+      ids_match_slots_ = true;
+    }
   }
 
 private:
+  // FASTA parsing assigns IDs in insertion order. Public and archived
+  // indexes may also contain sparse, reordered, or repeated IDs.
+  bool ids_match_slots_{true};
   std::vector<SequenceInfo> sequences_;
   std::unordered_map<std::string, SequenceId> name_to_id_;
 };
