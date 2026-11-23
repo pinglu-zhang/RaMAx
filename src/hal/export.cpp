@@ -230,6 +230,9 @@ public:
     // Callers must hold commonRunCacheMutex() while inspecting or publishing
     // the cache. Keeping synchronization with the prepared input makes cache
     // construction single-writer without changing either public export API.
+    bool disjointCommonRuns() const noexcept { return disjoint_common_runs_.load(); }
+    void rememberDisjointCommonRuns() const noexcept { disjoint_common_runs_.store(true); }
+
     std::mutex& commonRunCacheMutex() const noexcept {
         return common_run_cache_mutex_;
     }
@@ -252,6 +255,7 @@ private:
     std::filesystem::path spool_path_;
     std::vector<PreparedRecordIndex> records_;
     std::vector<PreparedManagerSequence> manager_sequences_;
+    mutable std::atomic<bool> disjoint_common_runs_{false};
     mutable std::mutex common_run_cache_mutex_;
     mutable std::optional<PreparedCommonRunCache> common_run_cache_;
 };
@@ -1235,6 +1239,7 @@ struct LeafOccurrence {
     const LeafRunSpan* span = nullptr;
     bool forward_to_canonical = true;
     uint32_t copy_index = 0;
+    uint32_t sequence_rank = 0;
 };
 
 class BlockIdList {
@@ -1706,167 +1711,51 @@ void compactRuns(
     FlatLeafSpanStorage& flat,
     const std::filesystem::path& scratch_directory) {
     static std::atomic<uint64_t> next_id{0};
-    std::filesystem::path metadata_path;
     std::filesystem::path dna_path;
-    const uint64_t clock_id = static_cast<uint64_t>(
-        std::chrono::steady_clock::now()
-            .time_since_epoch()
-            .count());
+    const auto clock_id = std::chrono::steady_clock::now().time_since_epoch().count();
     do {
-        metadata_path =
-            scratch_directory /
-            ("ramax-compact-runs-" +
-             std::to_string(clock_id) + "-" +
-             std::to_string(
-                 next_id.fetch_add(
-                     1,
-                     std::memory_order_relaxed)) +
-             ".bin");
-        dna_path = metadata_path;
-        dna_path += ".dna";
-    } while (std::filesystem::exists(metadata_path) ||
-             std::filesystem::exists(dna_path));
-    CacheFileGuard metadata_guard{metadata_path};
+        dna_path = scratch_directory /
+            ("ramax-compact-runs-" + std::to_string(clock_id) + "-" +
+             std::to_string(next_id.fetch_add(1, std::memory_order_relaxed)) + ".dna");
+    } while (std::filesystem::exists(dna_path));
     CacheFileGuard dna_guard{dna_path};
-    std::ofstream metadata_output(
-        metadata_path,
-        std::ios::binary | std::ios::trunc);
-    if (!metadata_output) {
-        throw std::runtime_error(
-            "Cannot create compact HAL run metadata spool");
-    }
-    std::ofstream dna_output(
-        dna_path,
-        std::ios::binary | std::ios::trunc);
+    std::ofstream dna_output(dna_path, std::ios::binary | std::ios::trunc);
     if (!dna_output) {
-        throw std::runtime_error(
-            "Cannot create compact HAL run DNA spool");
+        throw std::runtime_error("Cannot create compact HAL run DNA spool");
     }
     size_t occurrence_count = 0;
+    for (const auto& run : runs) {
+        if (run.leaf_spans.size() > flat.spans.max_size() - occurrence_count) {
+            throw std::overflow_error("HAL flat occurrence storage overflow");
+        }
+        occurrence_count += run.leaf_spans.size();
+    }
+    // Move metadata directly to its final flat order, freeing each former
+    // per-run allocation as we go. Only the DNA needs a disk-backed store.
+    flat.spans.reserve(occurrence_count);
     uint64_t dna_bytes = 0;
     for (auto& run : runs) {
-        const size_t count = run.leaf_spans.size();
-        if (count >
-            flat.spans.max_size() -
-                occurrence_count) {
-            throw std::overflow_error(
-                "HAL flat occurrence storage overflow");
-        }
-        for (const auto& span : run.leaf_spans) {
-            const std::array<uint64_t, 4> metadata{
-                (static_cast<uint64_t>(
-                     span.row_ordinal) << 32U) |
-                    span.leaf_name,
-                (static_cast<uint64_t>(
-                     span.chr_name) << 32U) |
-                    span.hal_sequence_name,
-                span.start,
-                (static_cast<uint64_t>(
-                     span.length) << 1U) |
-                    span.reversed};
-            writePreparedPod(
-                metadata_output,
-                metadata);
+        const size_t offset = flat.spans.size();
+        for (auto span : run.leaf_spans) {
             const auto dna = spanDNA(span);
-            if (dna.size() >
-                std::numeric_limits<uint64_t>::max() -
-                    dna_bytes) {
-                throw std::overflow_error(
-                    "Compact HAL run DNA spool size overflow");
+            if (dna.size() > std::numeric_limits<uint64_t>::max() - dna_bytes) {
+                throw std::overflow_error("Compact HAL run DNA spool size overflow");
             }
-            dna_output.write(
-                dna.data(),
-                static_cast<std::streamsize>(
-                    dna.size()));
-            if (!dna_output) {
-                throw std::runtime_error(
-                    "Failed writing compact HAL run DNA spool");
-            }
+            dna_output.write(dna.data(), static_cast<std::streamsize>(dna.size()));
+            span.dna_offset = dna_bytes;
+            flat.spans.push_back(span);
             dna_bytes += dna.size();
         }
-        run.leaf_spans.bindFlat(
-            flat,
-            occurrence_count);
-        occurrence_count += count;
-    }
-    metadata_output.close();
-    if (!metadata_output) {
-        throw std::runtime_error(
-            "Failed closing compact HAL run metadata spool");
+        run.leaf_spans.bindFlat(flat, offset);
     }
     dna_output.close();
-    if (!dna_output) {
-        throw std::runtime_error(
-            "Failed closing compact HAL run DNA spool");
+    if (!dna_output || std::filesystem::file_size(dna_path) != dna_bytes) {
+        throw std::runtime_error("Failed writing compact HAL run DNA spool");
     }
-    std::error_code size_error;
-    const uintmax_t on_disk_dna_bytes =
-        std::filesystem::file_size(
-            dna_path,
-            size_error);
-    if (size_error ||
-        on_disk_dna_bytes != dna_bytes) {
-        throw std::runtime_error(
-            "Compact HAL run DNA spool size is inconsistent");
-    }
-
     storage.clearDNA();
 #if defined(__GLIBC__)
     ::malloc_trim(0);
 #endif
-    flat.spans.reserve(occurrence_count);
-    std::ifstream input(
-        metadata_path,
-        std::ios::binary);
-    if (!input) {
-        throw std::runtime_error(
-            "Cannot reopen compact HAL run metadata spool");
-    }
-    LeafRunSpan span;
-    span.storage = &storage;
-    uint64_t dna_offset = 0;
-    for (size_t index = 0;
-         index < occurrence_count;
-         ++index) {
-        const auto metadata =
-            readPreparedPod<std::array<uint64_t, 4>>(
-                input);
-        if ((metadata[3] >> 33U) != 0) {
-            throw std::runtime_error(
-                "Compact HAL run length is out of range");
-        }
-        span.row_ordinal =
-            static_cast<uint32_t>(
-                metadata[0] >> 32U);
-        span.leaf_name =
-            static_cast<uint32_t>(metadata[0]);
-        span.chr_name =
-            static_cast<uint32_t>(
-                metadata[1] >> 32U);
-        span.hal_sequence_name =
-            static_cast<uint32_t>(metadata[1]);
-        span.start = metadata[2];
-        span.length =
-            static_cast<uint32_t>(
-                metadata[3] >> 1U);
-        span.reversed =
-            (metadata[3] & 1U) != 0;
-        if (span.length >
-            dna_bytes - dna_offset) {
-            throw std::runtime_error(
-                "Compact HAL run metadata exceeds its DNA spool");
-        }
-        span.dna_offset = dna_offset;
-        dna_offset += span.length;
-        flat.spans.push_back(span);
-    }
-    if (dna_offset != dna_bytes ||
-        input.peek() !=
-            std::char_traits<char>::eof()) {
-        throw std::runtime_error(
-            "Compact HAL run spool has trailing or missing data");
-    }
-    input.close();
     storage.adoptExternalDNA(
         dna_path,
         dna_bytes);
@@ -1935,6 +1824,20 @@ struct ChildCopyTable {
     int child_id = -1;
     std::vector<ChildRunCopies> runs;
     std::vector<uint32_t> values;
+    std::vector<uint32_t> index_by_run;
+
+    void indexDenseRuns() {
+        // Keep a binary search for sparsely represented children. Dense
+        // indices are rebuilt from the original table after disk replay.
+        if (runs.empty() || runs.back().run_id / 2 >= runs.size() ||
+            runs.size() >= kMissingDenseIndex) {
+            return;
+        }
+        index_by_run.assign(static_cast<size_t>(runs.back().run_id) + 1, kMissingDenseIndex);
+        for (size_t i = 0; i < runs.size(); ++i) {
+            index_by_run.at(static_cast<size_t>(runs[i].run_id)) = static_cast<uint32_t>(i);
+        }
+    }
 };
 
 using ChildRunCopyMap = std::vector<ChildCopyTable>;
@@ -2167,6 +2070,9 @@ NodeModel readNodeModel(
             readPreparedVector<ChildRunCopies>(input);
         table.values =
             readPreparedVector<uint32_t>(input);
+        if (load_mode == NodeModelLoadMode::FULL) {
+            table.indexDenseRuns();
+        }
         model.parent_copy_by_child_run.push_back(
             std::move(table));
     }
@@ -2350,6 +2256,17 @@ ChildCopyTable* findChildCopies(
 std::span<const uint32_t> childCopiesForRun(
     const ChildCopyTable& mapping,
     uint64_t run_id) {
+    if (!mapping.index_by_run.empty()) {
+        if (run_id >= mapping.index_by_run.size()) {
+            return {};
+        }
+        const uint32_t index = mapping.index_by_run[run_id];
+        if (index == kMissingDenseIndex) {
+            return {};
+        }
+        const auto& record = mapping.runs[index];
+        return {mapping.values.data() + record.values_offset, record.value_count};
+    }
     const auto it = std::lower_bound(
         mapping.runs.begin(),
         mapping.runs.end(),
@@ -2420,16 +2337,14 @@ void logHalMemory(
 
 
 struct ChildEdgeContribution {
-    uint64_t from = 0;
+    long double weighted_support = 0.0L;
     uint64_t to = 0;
+    uint64_t minimum_gap = std::numeric_limits<uint64_t>::max();
+    size_t next = 0;
+    uint32_t occurrence_support = 0;
+    int child_id = -1;
     bool from_forward_to_canonical = true;
     bool to_forward_to_canonical = true;
-    uint32_t occurrence_support = 0;
-    uint32_t left_length = 0;
-    uint32_t right_length = 0;
-    uint64_t minimum_gap = std::numeric_limits<uint64_t>::max();
-    long double weighted_support = 0.0L;
-    int child_id = -1;
 };
 
 struct FastInferenceResult {
@@ -2610,17 +2525,6 @@ void validateLeafNamesExact(
         message << "; missing sequence manager: " << name;
     }
     throw std::runtime_error(message.str());
-}
-
-std::string stripGaps(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c != '-') {
-            out.push_back(c);
-        }
-    }
-    return out;
 }
 
 std::string formatScaffoldName(const std::string& genome_name, size_t index) {
@@ -2889,71 +2793,117 @@ void restoreHalSoftmask(
     }
 }
 
-void appendColumnRuns(
-    const BlockMSA& msa,
-    const TreeMeta& tree,
-    RunStorage& storage,
-    std::vector<ColumnRun>& runs,
-    uint64_t& next_run_id) {
-    if (msa.alignment_length == 0) {
+struct RowRunCursor {
+    size_t next_change = 0;
+    uint32_t consumed = 0;
+    bool present = false;
+};
+
+// Every row is uniformly gap or non-gap until the earliest transition.
+// Cache each row's next transition so long ungapped rows are scanned once.
+template<class Row, class Emit>
+void visitElementaryRuns(const std::vector<Row>& rows,
+                         std::string Row::*aligned, Emit emit) {
+    if (rows.empty() || (rows.front().*aligned).empty()) {
         return;
     }
-    std::vector<AlignedOccurrence> aligned_rows;
-    aligned_rows.reserve(msa.leaf_rows.size());
-    for (const auto& row : msa.leaf_rows) {
-        aligned_rows.push_back(AlignedOccurrence{
-            row.row_id,
-            row.leaf_name,
-            row.chr_name,
-            row.segment_start,
-            row.segment_length,
-            row.reversed,
-            row.aligned});
+    const size_t width = (rows.front().*aligned).size();
+    if (width > std::numeric_limits<uint32_t>::max()) {
+        throw std::overflow_error("Elementary run column exceeds 32-bit range");
     }
-
-    for (auto& projection : projectElementaryRuns(aligned_rows)) {
-        ColumnRun run;
-        run.run_id = next_run_id++;
-        run.block_id = msa.block_id;
-        run.source_block_ids.push_back(msa.block_id);
-        run.col_beg = projection.col_beg;
-        run.col_end = projection.col_end;
-        run.secondary_homology = msa.secondary_homology;
-        run.leaf_spans.reserve(projection.occurrences.size());
-        for (auto& occurrence : projection.occurrences) {
-            const auto node_it =
-                tree.name_to_id.find(occurrence.genome_name);
-            if (node_it == tree.name_to_id.end()) {
-                throw std::runtime_error(
-                    "HAL export failed: projected leaf is absent from the phylogeny");
-            }
-            LeafRunSpan span;
-            span.storage = &storage;
-            span.row_ordinal =
-                parseRowOrdinal(occurrence.row_id);
-            span.leaf_name =
-                storage.intern(
-                    occurrence.genome_name);
-            span.chr_name =
-                storage.intern(
-                    occurrence.sequence_name);
-            span.hal_sequence_name =
-                storage.intern(
-                    makeQualifiedLeafSequenceName(
-                        occurrence.genome_name,
-                        occurrence.sequence_name));
-            span.start = occurrence.start;
-            span.length = occurrence.length;
-            span.reversed = occurrence.reversed;
-            span.dna_offset =
-                storage.appendDNA(occurrence.dna);
-            run.leaf_spans.push_back(
-                std::move(span));
+    std::unordered_set<std::string_view> ids;
+    for (const auto& row : rows) {
+        if (!ids.insert(row.row_id).second) {
+            throw std::runtime_error("Duplicate aligned occurrence row id: " + row.row_id);
         }
-        runs.push_back(std::move(run));
+        if ((row.*aligned).size() != width) {
+            throw std::runtime_error("Aligned occurrence rows have inconsistent column counts");
+        }
+    }
+    std::vector<RowRunCursor> cursors(rows.size());
+    for (size_t begin = 0; begin < width;) {
+        size_t end = width;
+        size_t present = 0;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            auto& cursor = cursors[i];
+            if (cursor.next_change == begin) {
+                const auto& bases = rows[i].*aligned;
+                cursor.present = bases[begin] != '-';
+                const size_t change = cursor.present
+                    ? bases.find('-', begin + 1)
+                    : bases.find_first_not_of('-', begin + 1);
+                cursor.next_change = std::min(change, width);
+            }
+            present += cursor.present;
+            end = std::min(end, cursor.next_change);
+        }
+        const auto length = static_cast<uint32_t>(end - begin);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (cursors[i].present && length > rows[i].segment_length - cursors[i].consumed) {
+                throw std::runtime_error("Aligned occurrence non-gap length differs from its source segment: " + rows[i].row_id);
+            }
+        }
+        if (present) {
+            emit(static_cast<uint32_t>(begin), static_cast<uint32_t>(end), present, cursors);
+        }
+        for (auto& cursor : cursors) {
+            if (cursor.present) {
+                cursor.consumed += length;
+            }
+        }
+        begin = end;
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (cursors[i].consumed != rows[i].segment_length) {
+            throw std::runtime_error("Aligned occurrence non-gap length differs from its source segment: " + rows[i].row_id);
+        }
     }
 }
 
+void appendColumnRuns(const BlockMSA& msa, const TreeMeta& tree, RunStorage& storage,
+                      std::vector<ColumnRun>& runs, uint64_t& next_run_id) {
+    if (msa.alignment_length == 0) {
+        return;
+    }
+    // Intern on first use, in the same column/row order as the public projector.
+    std::vector<std::optional<LeafRunSpan>> row_templates(msa.leaf_rows.size());
+    visitElementaryRuns(msa.leaf_rows, &LeafRow::aligned,
+        [&](uint32_t begin, uint32_t end, size_t present, const auto& cursors) {
+            ColumnRun run;
+            run.run_id = next_run_id++;
+            run.block_id = msa.block_id;
+            run.source_block_ids.push_back(msa.block_id);
+            run.col_beg = begin;
+            run.col_end = end;
+            run.secondary_homology = msa.secondary_homology;
+            run.leaf_spans.reserve(present);
+            for (size_t i = 0; i < cursors.size(); ++i) {
+                if (!cursors[i].present) {
+                    continue;
+                }
+                const auto& row = msa.leaf_rows[i];
+                if (!row_templates[i]) {
+                    if (!tree.name_to_id.contains(row.leaf_name)) {
+                        throw std::runtime_error("HAL export failed: projected leaf is absent from the phylogeny");
+                    }
+                    auto& span = row_templates[i].emplace();
+                    span.storage = &storage;
+                    span.row_ordinal = parseRowOrdinal(row.row_id);
+                    span.leaf_name = storage.intern(row.leaf_name);
+                    span.chr_name = storage.intern(row.chr_name);
+                    span.hal_sequence_name = storage.intern(makeQualifiedLeafSequenceName(row.leaf_name, row.chr_name));
+                    span.reversed = row.reversed;
+                }
+                auto span = *row_templates[i];
+                span.length = end - begin;
+                span.start = projectLeafInterval(row.segment_start, row.segment_length,
+                    row.reversed, cursors[i].consumed, span.length).start;
+                span.dna_offset = storage.appendDNA(std::string_view(row.aligned).substr(begin, span.length));
+                run.leaf_spans.push_back(span);
+            }
+            runs.push_back(std::move(run));
+        });
+}
 
 std::vector<ColumnRun> buildColumnRuns(
     const PreparedExportInput& prepared,
@@ -4092,6 +4042,31 @@ void finalizeNormalizedRun(
     }
 }
 
+void orderNormalizedRuns(std::vector<ColumnRun>& runs) {
+    std::sort(
+        runs.begin(),
+        runs.end(),
+        [](const ColumnRun& lhs,
+           const ColumnRun& rhs) {
+            return std::tie(
+                       lhs.block_id,
+                       lhs.col_beg,
+                       lhs.col_end,
+                       lhs.run_id) <
+                   std::tie(
+                       rhs.block_id,
+                       rhs.col_beg,
+                       rhs.col_end,
+                       rhs.run_id);
+        });
+    for (size_t run_index = 0;
+         run_index < runs.size();
+         ++run_index) {
+        runs[run_index].run_id =
+            run_index + 1;
+    }
+}
+
 RunNormalizationStats normalizeOverlappingColumnRuns(
     std::vector<ColumnRun>& runs,
     const TreeMeta& tree) {
@@ -4116,7 +4091,10 @@ RunNormalizationStats normalizeOverlappingColumnRuns(
 
     std::vector<OverlapConstraint> overlap_constraints;
 
-    RunCoordinateUnion coordinates(runs.size());
+    if (runs.size() > std::numeric_limits<uint32_t>::max()) {
+        throw std::overflow_error("Too many HAL column runs for coordinate unification");
+    }
+    std::optional<RunCoordinateUnion> coordinates;
     std::unordered_map<
         std::string,
         std::vector<LeafWindow>>
@@ -4235,7 +4213,10 @@ RunNormalizationStats normalizeOverlappingColumnRuns(
                     current_offset -
                     static_cast<int64_t>(sign) *
                         previous_offset;
-                coordinates.unite(
+                if (!coordinates) {
+                    coordinates.emplace(runs.size());
+                }
+                coordinates->unite(
                     previous.run_index,
                     current.run_index,
                     sign,
@@ -4260,6 +4241,11 @@ RunNormalizationStats normalizeOverlappingColumnRuns(
         }
     }
     windows_by_sequence.clear();
+    if (overlap_constraints.empty()) {
+        orderNormalizedRuns(runs);
+        stats.output_runs = runs.size();
+        return stats;
+    }
 
     std::map<uint32_t, std::vector<uint32_t>>
         members_by_root;
@@ -4269,8 +4255,8 @@ RunNormalizationStats normalizeOverlappingColumnRuns(
          run_index < runs.size();
          ++run_index) {
         transforms[run_index] =
-            coordinates.find(run_index);
-        if (coordinates.componentSize(
+            coordinates->find(run_index);
+        if (coordinates->componentSize(
                 transforms[run_index].root) > 1) {
             members_by_root[
                 transforms[run_index].root]
@@ -4303,7 +4289,7 @@ RunNormalizationStats normalizeOverlappingColumnRuns(
     for (uint32_t run_index = 0;
          run_index < runs.size();
          ++run_index) {
-        if (coordinates.componentSize(
+        if (coordinates->componentSize(
                 transforms[run_index].root) == 1) {
             normalized.push_back(
                 std::move(runs[run_index]));
@@ -4730,28 +4716,7 @@ RunNormalizationStats normalizeOverlappingColumnRuns(
         }
     }
 
-    std::sort(
-        normalized.begin(),
-        normalized.end(),
-        [](const ColumnRun& lhs,
-           const ColumnRun& rhs) {
-            return std::tie(
-                       lhs.block_id,
-                       lhs.col_beg,
-                       lhs.col_end,
-                       lhs.run_id) <
-                   std::tie(
-                       rhs.block_id,
-                       rhs.col_beg,
-                       rhs.col_end,
-                       rhs.run_id);
-        });
-    for (size_t run_index = 0;
-         run_index < normalized.size();
-         ++run_index) {
-        normalized[run_index].run_id =
-            run_index + 1;
-    }
+    orderNormalizedRuns(normalized);
     runs = std::move(normalized);
     stats.output_runs = runs.size();
     return stats;
@@ -4798,26 +4763,38 @@ void restoreSelectedRunSoftmask(
     std::vector<ColumnRun>& runs,
     RunStorage& storage,
     const SoftMask::IndexMap& softmask_indexes,
-    bool source_lengths_valid) {
+    bool source_lengths_valid,
+    int parallel_threads) {
     if (!source_lengths_valid) {
         throw std::runtime_error(
             "Prepared occurrence length differs from its source segment");
     }
-    std::string dna;
-    for (auto& run : runs) {
-        for (auto& span : run.leaf_spans) {
-            const auto original = spanDNA(span);
-            dna.assign(
-                original.begin(),
-                original.end());
-            restoreHalSoftmask(
-                span,
-                dna,
-                softmask_indexes);
-            storage.replaceDNA(
-                span.dna_offset,
-                dna);
+    // Before overlap normalization, each selected span owns a distinct pooled
+    // DNA slice. Both fresh projection and cache replay allocate one per span.
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+#pragma omp parallel num_threads(std::max(1, parallel_threads)) if(runs.size() >= 4096)
+    {
+        std::string dna;
+#pragma omp for schedule(static)
+        for (size_t i = 0; i < runs.size(); ++i) {
+            try {
+                for (const auto& span : runs[i].leaf_spans) {
+                    const auto original = spanDNA(span);
+                    dna.assign(original.begin(), original.end());
+                    restoreHalSoftmask(span, dna, softmask_indexes);
+                    storage.replaceDNA(span.dna_offset, dna);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(failure_mutex);
+                if (!failure) {
+                    failure = std::current_exception();
+                }
+            }
         }
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
     }
 }
 
@@ -4873,9 +4850,7 @@ PreparedColumnRuns prepareCommonColumnRuns(
     return result;
 }
 
-void sanitizeLeafCoverage(
-    const std::vector<ColumnRun>& runs,
-    const std::map<SpeciesName, SeqPro::SharedManagerVariant>& seqpro_managers) {
+void checkNormalizedIntervals(const std::vector<ColumnRun>& runs) {
 
     struct LeafWindow {
         uint64_t start = 0;
@@ -4917,6 +4892,41 @@ void sanitizeLeafCoverage(
         }
     }
 
+}
+
+// Soft-mask restoration changes bases, never geometry. A disjoint common
+// input certified by the first consumer only needs its canonical run order.
+// Replayed spans are still checked for overlap before publication.
+RunNormalizationStats normalizeForConsumer(const PreparedExportInput& prepared,
+                                           std::vector<ColumnRun>& runs,
+                                           const TreeMeta& tree) {
+    if (prepared.disjointCommonRuns()) {
+        for (const auto& run : runs) {
+            const auto length = runColumnLength(run);
+            for (const auto& span : run.leaf_spans) {
+                if (span.length != length || span.length == 0 ||
+                    span.start > std::numeric_limits<uint64_t>::max() - span.length) {
+                    throw std::runtime_error("Invalid replayed elementary run span");
+                }
+            }
+        }
+        checkNormalizedIntervals(runs);
+        orderNormalizedRuns(runs);
+        RunNormalizationStats stats;
+        stats.input_runs = stats.output_runs = runs.size();
+        return stats;
+    }
+    auto stats = normalizeOverlappingColumnRuns(runs, tree);
+    if (stats.overlap_constraints == 0) {
+        prepared.rememberDisjointCommonRuns();
+    } else {
+        checkNormalizedIntervals(runs);
+    }
+    return stats;
+}
+
+void checkManagerSequenceLengths(
+    const std::map<SpeciesName, SeqPro::SharedManagerVariant>& seqpro_managers) {
     for (const auto& [species_name, shared_mgr] : seqpro_managers) {
         for (const auto& chr_name : fetchSequenceNames(shared_mgr)) {
             (void)fetchSequenceLength(shared_mgr, chr_name);
@@ -5354,8 +5364,8 @@ void exportCanonicalMafImpl(
     const auto& preparation =
         prepared_runs.stats;
     const auto normalization =
-        normalizeOverlappingColumnRuns(
-            runs,
+        normalizeForConsumer(
+            prepared, runs,
             leaf_tree);
     FlatLeafSpanStorage flat_spans;
     compactRuns(
@@ -5382,7 +5392,7 @@ void exportCanonicalMafImpl(
         compact_maf_bytes,
         run_storage.dnaCapacityBytes(),
         run_storage.dnaDiskBytes());
-    sanitizeLeafCoverage(runs, seqpro_managers);
+    checkManagerSequenceLengths(seqpro_managers);
 
     const std::filesystem::path absolute_path =
         std::filesystem::absolute(maf_path);
@@ -5746,7 +5756,16 @@ std::vector<EdgeSupport> collectAdjacencySupport(
         uint32_t length = 0;
     };
 
+    // Occurrence IDs of a model are contiguous. Most oriented ends have a
+    // single neighbor in one child. Hash only competing neighbors on that end.
+    constexpr size_t none = std::numeric_limits<size_t>::max();
+    struct Incident {
+        size_t head = none;
+        std::array<size_t, 2> first_on_end{none, none};
+    };
+    std::vector<Incident> incident(model.occurrences.size());
     std::vector<ChildEdgeContribution> contributions;
+    contributions.reserve(model.occurrences.size());
     for (int child_id :
          tree.nodes[static_cast<size_t>(node_id)].children) {
         const ChildCopyTable* child_mapping =
@@ -5765,11 +5784,33 @@ std::vector<EdgeSupport> collectAdjacencySupport(
                     config.phylogenetic_phi) *
                 branch_length);
 
-        std::unordered_map<
-            RunPairKey,
-            ChildEdgeContribution,
-            RunPairKeyHash>
-            child_edges;
+        std::unordered_map<RunPairKey, size_t, RunPairKeyHash> competing;
+        auto contribution_for = [&](const RunPairKey& key) -> ChildEdgeContribution& {
+            auto& vertex = incident.at(static_cast<size_t>(key.from - model.first_occurrence));
+            auto& direct = vertex.first_on_end[key.from_forward_to_canonical];
+            size_t* slot = &direct;
+            if (direct != none && contributions[direct].child_id == child_id) {
+                const auto& first = contributions[direct];
+                if (first.to == key.to && first.to_forward_to_canonical == key.to_forward_to_canonical) {
+                    return contributions[direct];
+                }
+                auto [pos, added] = competing.try_emplace(key, none);
+                if (!added) {
+                    return contributions[pos->second];
+                }
+                slot = &pos->second;
+            }
+            const size_t index = contributions.size();
+            auto& entry = contributions.emplace_back();
+            entry.to = key.to;
+            entry.from_forward_to_canonical = key.from_forward_to_canonical;
+            entry.to_forward_to_canonical = key.to_forward_to_canonical;
+            entry.child_id = child_id;
+            entry.next = vertex.head;
+            vertex.head = index;
+            *slot = index;
+            return entry;
+        };
         auto parent_occurrence =
             [&](uint64_t run_id,
                 uint32_t copy_index)
@@ -5843,38 +5884,7 @@ std::vector<EdgeSupport> collectAdjacencySupport(
                         gap_bases};
                     const RunPairKey key =
                         canonical_key(vote);
-                    auto [edge_it, inserted] =
-                        child_edges.try_emplace(
-                            key);
-                    auto& contribution =
-                        edge_it->second;
-                    if (inserted) {
-                        contribution.from =
-                            key.from;
-                        contribution.to =
-                            key.to;
-                        contribution
-                            .from_forward_to_canonical =
-                            key.from_forward_to_canonical;
-                        contribution
-                            .to_forward_to_canonical =
-                            key.to_forward_to_canonical;
-                        contribution.child_id =
-                            child_id;
-                    }
-                    const bool
-                        canonical_preserves_order =
-                            key.from ==
-                            previous
-                                ->occurrence_id;
-                    contribution.left_length =
-                        canonical_preserves_order
-                            ? previous->length
-                            : current.length;
-                    contribution.right_length =
-                        canonical_preserves_order
-                            ? current.length
-                            : previous->length;
+                    auto& contribution = contribution_for(key);
                     contribution.minimum_gap =
                         std::min(
                             contribution
@@ -5971,83 +5981,60 @@ std::vector<EdgeSupport> collectAdjacencySupport(
             }
         }
 
-        contributions.reserve(
-            contributions.size() +
-            child_edges.size());
-        for (auto& [key, edge] :
-             child_edges) {
-            (void)key;
-            contributions.push_back(
-                std::move(edge));
-        }
     }
-
-    std::sort(
-        contributions.begin(),
-        contributions.end(),
-        [](const auto& lhs, const auto& rhs) {
-            return std::tie(
-                       lhs.from,
-                       lhs.to,
-                       lhs.from_forward_to_canonical,
-                       lhs.to_forward_to_canonical,
-                       lhs.child_id) <
-                   std::tie(
-                       rhs.from,
-                       rhs.to,
-                       rhs.from_forward_to_canonical,
-                       rhs.to_forward_to_canonical,
-                       rhs.child_id);
-        });
 
     std::vector<EdgeSupport> edges;
     edges.reserve(contributions.size());
-    size_t index = 0;
-    while (index < contributions.size()) {
-        EdgeSupport edge;
-        edge.from = contributions[index].from;
-        edge.to = contributions[index].to;
-        edge.from_forward_to_canonical =
-            contributions[index]
-                .from_forward_to_canonical;
-        edge.to_forward_to_canonical =
-            contributions[index]
-                .to_forward_to_canonical;
-        while (index < contributions.size() &&
-               contributions[index].from ==
-                   edge.from &&
-               contributions[index].to ==
-                   edge.to &&
-               contributions[index]
-                       .from_forward_to_canonical ==
-                   edge
-                       .from_forward_to_canonical &&
-               contributions[index]
-                       .to_forward_to_canonical ==
-                   edge
-                       .to_forward_to_canonical) {
-            edge.occurrence_support +=
-                contributions[index]
-                    .occurrence_support;
-            edge.supporting_children.push_back(
-                contributions[index].child_id);
-            edge.weighted_support +=
-                contributions[index]
-                    .weighted_support;
-            edge.minimum_gap =
-                std::min(
-                    edge.minimum_gap,
-                    contributions[index]
-                        .minimum_gap);
-            ++index;
+    std::vector<const ChildEdgeContribution*> neighbors;
+    for (size_t i = 0; i < incident.size(); ++i) {
+        neighbors.clear();
+        for (size_t index = incident[i].head; index != none; index = contributions[index].next) {
+            neighbors.push_back(&contributions[index]);
         }
-        edges.push_back(std::move(edge));
+        std::sort(neighbors.begin(), neighbors.end(), [](const auto* a, const auto* b) {
+            return std::tie(a->to, a->from_forward_to_canonical, a->to_forward_to_canonical, a->child_id)
+                 < std::tie(b->to, b->from_forward_to_canonical, b->to_forward_to_canonical, b->child_id);
+        });
+        // Same (from,to,orientation,child) order and same per-child floating
+        // point accumulation as the full edge sort, including duplicate votes.
+        size_t first = 0;
+        while (first < neighbors.size()) {
+            auto& edge = edges.emplace_back();
+            const auto& key = *neighbors[first];
+            edge.from = model.first_occurrence + i;
+            edge.to = key.to;
+            edge.from_forward_to_canonical = key.from_forward_to_canonical;
+            edge.to_forward_to_canonical = key.to_forward_to_canonical;
+            size_t end = first + 1;
+            while (end < neighbors.size() &&
+                   neighbors[end]->to == key.to &&
+                   neighbors[end]->from_forward_to_canonical == key.from_forward_to_canonical &&
+                   neighbors[end]->to_forward_to_canonical == key.to_forward_to_canonical) {
+                ++end;
+            }
+            edge.supporting_children.reserve(end - first);
+            for (; first < end; ++first) {
+                const auto& part = *neighbors[first];
+                edge.occurrence_support += part.occurrence_support;
+                edge.weighted_support += part.weighted_support;
+                edge.minimum_gap = std::min(edge.minimum_gap, part.minimum_gap);
+                edge.supporting_children.push_back(part.child_id);
+            }
+        }
     }
     return edges;
 }
 
 std::unordered_map<std::string, std::vector<LeafOccurrence>> buildLeafPaths(
-    const std::vector<ColumnRun>& runs) {
+    const std::vector<ColumnRun>& runs, const RunStorage& storage, int threads) {
+    std::vector<uint32_t> order(storage.identityCount()), rank(storage.identityCount());
+    std::iota(order.begin(), order.end(), 0U);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return storage.identity(a) < storage.identity(b);
+    });
+    for (size_t i = 0; i < order.size(); ++i) {
+        rank[order[i]] = static_cast<uint32_t>(i);
+    }
 
     std::unordered_map<std::string, std::vector<LeafOccurrence>> paths;
     // Normalized run IDs are the dense 1..runs.size() domain. Reuse one
@@ -6065,31 +6052,30 @@ std::unordered_map<std::string, std::vector<LeafOccurrence>> buildLeafPaths(
                     LeafOccurrence{
                         run.run_id,
                         &span,
-                        !span.reversed});
+                        !span.reversed, 0, rank.at(span.hal_sequence_name)});
         }
     }
-    for (auto& [leaf_name, ordered] : paths) {
-        (void)leaf_name;
-        std::sort(
-            ordered.begin(),
-            ordered.end(),
-            [](const auto& a, const auto& b) {
-                const auto& a_sequence =
-                    spanIdentity(
-                        *a.span,
-                        a.span->hal_sequence_name);
-                const auto& b_sequence =
-                    spanIdentity(
-                        *b.span,
-                        b.span->hal_sequence_name);
-                if (a_sequence != b_sequence) {
-                    return a_sequence < b_sequence;
-                }
-                if (a.span->start != b.span->start) {
-                    return a.span->start < b.span->start;
-                }
-                return a.run_id < b.run_id;
-            });
+    std::vector<std::vector<LeafOccurrence>*> leaf_paths;
+    for (auto& entry : paths) {
+        leaf_paths.push_back(&entry.second);
+    }
+    const int workers = static_cast<int>(std::min<size_t>(
+        std::max(1, threads), std::max<size_t>(1, leaf_paths.size())));
+#pragma omp parallel for num_threads(workers) schedule(dynamic)
+    for (size_t i = 0; i < leaf_paths.size(); ++i) {
+        auto& ordered = *leaf_paths[i];
+        std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+            if (a.sequence_rank != b.sequence_rank) {
+                return a.sequence_rank < b.sequence_rank;
+            }
+            if (a.span->start != b.span->start) {
+                return a.span->start < b.span->start;
+            }
+            return a.run_id < b.run_id;
+        });
+    }
+    for (auto* path : leaf_paths) {
+        auto& ordered = *path;
         for (auto& occurrence : ordered) {
             if (occurrence.run_id == 0 ||
                 occurrence.run_id > runs.size()) {
@@ -6558,7 +6544,7 @@ NodeModel buildNodeModel(
         for (int child_id :
              tree.nodes[node_id].children) {
             model.parent_copy_by_child_run.push_back(
-                ChildCopyTable{child_id, {}, {}});
+                ChildCopyTable{child_id, {}, {}, {}});
         }
         std::sort(
             model.parent_copy_by_child_run.begin(),
@@ -6653,6 +6639,9 @@ NodeModel buildNodeModel(
                        run_id) {
                 ++run_context_end;
             }
+            // Each supported ancestral copy consumes at least two distinct
+            // child contexts. With fewer than four, every mapping is copy 0.
+            const bool may_have_multiple_copies = run_context_end - context_index >= 4;
             size_t child_context_begin =
                 context_index;
             while (child_context_begin <
@@ -6669,10 +6658,9 @@ NodeModel buildNodeModel(
                            child_id) {
                     const auto& context =
                         contexts[child_context_end];
-                    copies_by_signature[
-                        context.signature][child_id]
-                            .push_back(
-                                context.copy_index);
+                    if (may_have_multiple_copies) {
+                        copies_by_signature[context.signature][child_id].push_back(context.copy_index);
+                    }
                     ++child_context_end;
                 }
                 auto* table =
@@ -6696,7 +6684,9 @@ NodeModel buildNodeModel(
                 const uint32_t offset =
                     static_cast<uint32_t>(
                         table->values.size());
-                value_offsets.emplace(child_id, offset);
+                if (may_have_multiple_copies) {
+                    value_offsets.emplace(child_id, offset);
+                }
                 table->runs.push_back(
                     ChildRunCopies{
                         run_id,
@@ -6784,6 +6774,9 @@ NodeModel buildNodeModel(
         }
     }
 
+    for (auto& table : model.parent_copy_by_child_run) {
+        table.indexDenseRuns();
+    }
     size_t total_occurrence_count = 0;
     for (const auto& run : model.runs) {
         if (total_occurrence_count >
@@ -8658,91 +8651,27 @@ LeafInterval projectLeafInterval(
 
 std::vector<ElementaryRunProjection> projectElementaryRuns(
     const std::vector<AlignedOccurrence>& rows) {
-    if (rows.empty()) {
-        return {};
-    }
-
-    const size_t column_count = rows.front().aligned_dna.size();
-    if (column_count == 0) {
-        return {};
-    }
-
-    std::unordered_set<std::string> row_ids;
-    row_ids.reserve(rows.size());
-    std::vector<std::vector<uint32_t>> prefixes(rows.size());
-    for (size_t row_index = 0; row_index < rows.size(); ++row_index) {
-        const auto& row = rows[row_index];
-        if (!row_ids.insert(row.row_id).second) {
-            throw std::runtime_error("Duplicate aligned occurrence row id: " + row.row_id);
-        }
-        if (row.aligned_dna.size() != column_count) {
-            throw std::runtime_error("Aligned occurrence rows have inconsistent column counts");
-        }
-        auto& prefix = prefixes[row_index];
-        prefix.assign(column_count + 1, 0);
-        for (size_t col = 0; col < column_count; ++col) {
-            prefix[col + 1] = prefix[col] + (row.aligned_dna[col] != '-' ? 1u : 0u);
-        }
-        if (prefix.back() != row.segment_length) {
-            throw std::runtime_error(
-                "Aligned occurrence non-gap length differs from its source segment: " + row.row_id);
-        }
-    }
-
-    auto same_mask = [&](size_t lhs, size_t rhs) {
-        for (const auto& row : rows) {
-            if ((row.aligned_dna[lhs] != '-') != (row.aligned_dna[rhs] != '-')) {
-                return false;
-            }
-        }
-        return true;
-    };
-
     std::vector<ElementaryRunProjection> projections;
-    size_t col = 0;
-    while (col < column_count) {
-        size_t next = col + 1;
-        while (next < column_count && same_mask(col, next)) {
-            ++next;
-        }
-
-        ElementaryRunProjection projection;
-        projection.col_beg = static_cast<uint32_t>(col);
-        projection.col_end = static_cast<uint32_t>(next);
-        projection.occurrences.reserve(rows.size());
-        for (size_t row_index = 0; row_index < rows.size(); ++row_index) {
-            const auto& row = rows[row_index];
-            if (row.aligned_dna[col] == '-') {
-                continue;
+    visitElementaryRuns(rows, &AlignedOccurrence::aligned_dna,
+        [&](uint32_t begin, uint32_t end, size_t present, const auto& cursors) {
+            ElementaryRunProjection run;
+            run.col_beg = begin;
+            run.col_end = end;
+            run.occurrences.reserve(present);
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (!cursors[i].present) {
+                    continue;
+                }
+                const auto& row = rows[i];
+                const auto interval = projectLeafInterval(row.segment_start, row.segment_length,
+                    row.reversed, cursors[i].consumed, end - begin);
+                run.occurrences.push_back({row.row_id, row.genome_name, row.sequence_name,
+                    interval.start, interval.length, row.reversed, row.aligned_dna.substr(begin, end - begin)});
             }
-            uint32_t non_gap_before = prefixes[row_index][col];
-            uint32_t run_length = prefixes[row_index][next] - non_gap_before;
-            LeafInterval interval = projectLeafInterval(
-                row.segment_start,
-                row.segment_length,
-                row.reversed,
-                non_gap_before,
-                run_length);
-
-            ProjectedOccurrence occurrence;
-            occurrence.row_id = row.row_id;
-            occurrence.genome_name = row.genome_name;
-            occurrence.sequence_name = row.sequence_name;
-            occurrence.start = interval.start;
-            occurrence.length = interval.length;
-            occurrence.reversed = !interval.forward_to_parent;
-            occurrence.dna = stripGaps(row.aligned_dna.substr(col, next - col));
-            projection.occurrences.push_back(std::move(occurrence));
-        }
-        if (!projection.occurrences.empty()) {
-            projections.push_back(std::move(projection));
-        }
-        col = next;
-    }
+            projections.push_back(std::move(run));
+        });
     return projections;
 }
-
-
 
 bool computeForwardToParent(bool child_forward_to_canonical, bool parent_forward_to_canonical) {
     return child_forward_to_canonical == parent_forward_to_canonical;
@@ -10897,10 +10826,11 @@ void exportToHal(
         runs,
         run_storage,
         softmask_indexes,
-        preparation.source_lengths_valid);
+        preparation.source_lengths_valid,
+        config.parallel_threads);
     const auto normalization =
-        normalizeOverlappingColumnRuns(
-            runs,
+        normalizeForConsumer(
+            prepared, runs,
             tree);
     FlatLeafSpanStorage flat_spans;
     compactRuns(
@@ -10930,7 +10860,7 @@ void exportToHal(
         normalization.connected_components,
         normalization.overlap_constraints,
         normalization.duplicate_leaf_occurrences);
-    sanitizeLeafCoverage(runs, seqpro_managers);
+    checkManagerSequenceLengths(seqpro_managers);
     local_stats.build_runs_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - build_runs_begin).count());
 
@@ -11005,7 +10935,7 @@ void exportToHal(
         local_stats.observed_occurrence_count);
 
 
-    auto leaf_paths = buildLeafPaths(runs);
+    auto leaf_paths = buildLeafPaths(runs, run_storage, config.parallel_threads);
     auto build_models_begin = Clock::now();
     DiskNodeModelStore model_store(
         prepared.spoolPath().parent_path());

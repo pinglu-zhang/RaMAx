@@ -65,8 +65,9 @@ using PreparedByGenome = std::vector<std::vector<PreparedSequence>>;
 struct BottomState {
     hal_index_t array_index = hal::NULL_INDEX;
     hal_index_t duplicate_tail = hal::NULL_INDEX;
+    hal_index_t first_child_top = hal::NULL_INDEX;
+    hal_size_t length = 0;
 };
-static_assert(sizeof(BottomState) == 2 * sizeof(hal_index_t));
 
 class GenomeCloser {
 public:
@@ -139,9 +140,8 @@ hal_size_t checkedAdd(hal_size_t lhs, hal_size_t rhs,
     return lhs + rhs;
 }
 
-hal_index_t absoluteStart(const hal::Sequence& sequence, uint64_t local_start,
+hal_index_t absoluteStart(hal_index_t sequence_start, uint64_t local_start,
                           const std::string& context) {
-    const hal_index_t sequence_start = sequence.getStartPosition();
     if (sequence_start < 0 ||
         local_start > static_cast<uint64_t>(
                           std::numeric_limits<hal_index_t>::max() -
@@ -205,7 +205,7 @@ void writeBorrowedDna(hal::Sequence& sequence, std::string_view dna) {
         static_cast<hal_size_t>(dna.size()));
 }
 
-void writeLeafDna(
+const SeqPro::SequenceManager& writeLeafDna(
     hal::Sequence& sequence,
     const std::pair<std::string, std::string>& source,
     const std::map<SpeciesName, SeqPro::SharedManagerVariant>& managers,
@@ -240,11 +240,11 @@ void writeLeafDna(
         softmask_it->second->restore(source.second, offset, buffer);
         hal::ramaxWriteBulkDna(
             *sequence.getGenome(),
-            absoluteStart(sequence, offset, sequence.getFullName()),
+            absoluteStart(sequence.getStartPosition(), offset, sequence.getFullName()),
             buffer.data(), static_cast<hal_size_t>(buffer.size()));
         offset += length;
     }
-    manager.releaseMappedPages();
+    return manager;
 }
 
 PreparedByGenome prepareEmissions(
@@ -352,6 +352,11 @@ void setNewGenomeDimensionsAndDna(
         genome.setDimensions(dimensions);
     }
 
+    // MADV_DONTNEED applies to the entire FASTA mapping. Batch this hint so
+    // fragmented assemblies can reuse pages shared by neighboring scaffolds.
+    constexpr uint64_t release_interval = 64ULL << 20;
+    const SeqPro::SequenceManager* active_manager = nullptr;
+    uint64_t leaf_bytes = 0;
     for (const PreparedSequence& prepared : sequences) {
         if (prepared.length == 0) {
             continue;
@@ -366,13 +371,29 @@ void setNewGenomeDimensionsAndDna(
         if (emission.dna) {
             writeBorrowedDna(*sequence, *emission.dna);
         } else if (emission.leaf_source) {
-            writeLeafDna(*sequence, *emission.leaf_source, managers,
-                         softmask_indexes);
+            const auto& manager = writeLeafDna(*sequence, *emission.leaf_source, managers,
+                                               softmask_indexes);
+            if (active_manager != &manager) {
+                if (active_manager) {
+                    active_manager->releaseMappedPages();
+                }
+                active_manager = &manager;
+                leaf_bytes = 0;
+            }
+            if (prepared.length >= release_interval - leaf_bytes) {
+                manager.releaseMappedPages();
+                leaf_bytes = 0;
+            } else {
+                leaf_bytes += prepared.length;
+            }
         } else {
             throw std::runtime_error(
                 "Missing DNA source for non-empty HAL sequence " +
                 emission.genome_name + "." + emission.seq_name);
         }
+    }
+    if (active_manager && leaf_bytes != 0) {
+        active_manager->releaseMappedPages();
     }
 }
 
@@ -429,7 +450,8 @@ std::vector<BottomState> initializeBottoms(
         if (emission.bottoms.empty()) {
             continue;
         }
-        auto iterator = sequence->getBottomSegmentIterator();
+        hal_index_t array_index = sequence->getBottomSegmentArrayIndex();
+        const auto sequence_start = sequence->getStartPosition();
         const std::string context =
             emission.genome_name + "." + emission.seq_name;
         for (const BottomSegmentLine& line : emission.bottoms) {
@@ -438,14 +460,12 @@ std::vector<BottomState> initializeBottoms(
                 throw std::runtime_error(
                     "HAL bottom names are not a bounded unique 1-based set");
             }
-            hal::BottomSegment* segment = iterator->getBottomSegment();
-            const hal_index_t array_index = segment->getArrayIndex();
             root_rows.initializeBottom(
                 array_index,
-                absoluteStart(*sequence, line.start, context),
+                absoluteStart(sequence_start, line.start, context),
                 line.length);
-            bottom_state[line.name].array_index = array_index;
-            iterator->toRight();
+            bottom_state[line.name].array_index = array_index++;
+            bottom_state[line.name].length = line.length;
         }
     }
 
@@ -467,6 +487,7 @@ void initializeChildTops(
     // never accumulates across children.
     for (BottomState& state : bottom_state) {
         state.duplicate_tail = hal::NULL_INDEX;
+        state.first_child_top = hal::NULL_INDEX;
     }
     const hal_index_t child_index = root.getChildIndex(&child);
     if (child_index == hal::NULL_INDEX) {
@@ -476,7 +497,6 @@ void initializeChildTops(
     hal::RamaxHdf5SegmentWriter root_rows(root);
     hal::RamaxHdf5SegmentWriter child_rows(child);
 
-    auto parent_iterator = root.getBottomSegmentIterator();
     auto paralogy_iterator = child.getTopSegmentIterator();
 
     for (const PreparedSequence& prepared : sequences) {
@@ -494,13 +514,12 @@ void initializeChildTops(
             continue;
         }
 
-        auto top_iterator = sequence->getTopSegmentIterator();
+        hal_index_t top_index = sequence->getTopSegmentArrayIndex();
+        const auto sequence_start = sequence->getStartPosition();
         const std::string context = emission.genome_name + "." + emission.seq_name;
         for (const TopSegmentLine& line : emission.tops) {
-            hal::TopSegment* top = top_iterator->getTopSegment();
-            const hal_index_t top_index = top->getArrayIndex();
             const hal_index_t top_start =
-                absoluteStart(*sequence, line.start, context);
+                absoluteStart(sequence_start, line.start, context);
             const bool parent_reversed =
                 line.parent_bottom_name ? !line.forward_to_parent : true;
             child_rows.initializeTop(
@@ -515,19 +534,15 @@ void initializeChildTops(
                 }
                 BottomState& state = bottom_state[name];
                 const hal_index_t parent_index = state.array_index;
-                parent_iterator->getBottomSegment()->setArrayIndex(&root,
-                                                                   parent_index);
-                hal::BottomSegment* parent =
-                    parent_iterator->getBottomSegment();
-                if (parent->getLength() != line.length) {
+                if (state.length != line.length) {
                     throw std::runtime_error(
                         "HAL parent and child segment lengths differ");
                 }
                 child_rows.setTopParentIndex(top_index, parent_index);
 
-                const hal_index_t first_index =
-                    parent->getChildIndex(child_index);
+                const hal_index_t first_index = state.first_child_top;
                 if (first_index == hal::NULL_INDEX) {
+                    state.first_child_top = top_index;
                     root_rows.setBottomChild(
                         parent_index, child_index, top_index,
                         parent_reversed);
@@ -571,7 +586,7 @@ void initializeChildTops(
                     }
                 }
             }
-            top_iterator->toRight();
+            ++top_index;
         }
     }
 }
@@ -709,8 +724,8 @@ void NativeHalWriter::appendSubtree(
         initializeBottoms(*root, root_sequences);
     // For B root bottoms the complete writer-owned row-linking allocation is
     // one BottomState per dense name plus the unused zero slot:
-    // (B + 1) * (2 * sizeof(hal_index_t)); there is no T-row-sized writer
-    // scratch and this allocation is reused for every child.  HAL's native
+    // (B + 1) * sizeof(BottomState). Length and the current child's first
+    // top are available without random reads of the HAL bottom array.  HAL's native
     // arrays retain the root's B bottom rows and any existing T_root top rows,
     // plus only the current child's T_child top rows.  Closing each child
     // flushes its arrays before the next child's arrays are populated.

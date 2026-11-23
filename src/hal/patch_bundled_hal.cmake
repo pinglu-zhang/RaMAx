@@ -859,9 +859,9 @@ set(after_array_includes [=[#include <algorithm>
 
 namespace {
 // Compression never calls HDF5 from a worker. In-flight compressed bytes and
-// the final padded chunk share this budget; at most eight zlib states are live.
+// the final padded chunk share this budget. Each worker owns one zlib state.
 constexpr size_t ramaxCompressionBufferBytes = 32U * 1024U * 1024U;
-constexpr int ramaxCompressionMaxThreads = 8;
+constexpr int ramaxCompressionMaxThreads = 32;
 constexpr size_t ramaxCompressionMaxSlots = 256;
 
 struct RamaxDeflater {
