@@ -166,6 +166,7 @@ private:
         sdsl::int_vector<0>& ref_global_cache,
         SeqPro::Length sampling_interval) const;
 
+    uint_t uniqueAccurateAdvance(const SearchCursor& cursor, uint_t minimum) const;
     PrefixMatch longestPrefix(const char* query, uint_t query_length,
         SAInterval search_range, uint_t known_depth,
         uint_t accepted_frequency_limit) const;
@@ -173,6 +174,8 @@ private:
         uint_t shift) const;
     void buildPrefixDirectory(uint_t thread_count);
     void buildSeedFilter(uint_t thread_count);
+    void buildSeedDirectory(uint_t thread_count);
+    SAInterval seedInterval(const char* query, SAInterval range) const noexcept;
     bool mayContainSeed(const char* query) const noexcept;
 
     uint64_t suffixAt(uint64_t row) const noexcept;
@@ -201,6 +204,14 @@ private:
     uint_t total_size{0};
     std::vector<uint64_t> excluded_reverse_positions;
     std::vector<SAInterval> prefix_directory;
+    // Rows sharing a canonical head are contiguous. Within a head range the
+    // seven-base tail tags follow the same lexicographic order as the SA.
+    struct SeedRange { uint32_t begin = 0, end = 0; };
+    unsigned seed_head_length = 0;
+    std::vector<SeedRange> seed_heads;
+    // In directory mode the upper 16 bits of each LCP word hold the tail
+    // tag. A saturated low half has its exact LCP stored by row below.
+    std::vector<std::pair<uint32_t, uint32_t>> long_lcps;
     std::vector<uint64_t> seed_filter;
     unsigned seed_hash_shift{0};
 };

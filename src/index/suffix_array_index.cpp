@@ -140,6 +140,44 @@ bool isSaCanonicalBase(char base) noexcept {
     return base == 'A' || base == 'C' || base == 'G' || base == 'T';
 }
 
+constexpr unsigned kSeedTailLength = 7;
+
+// ASCII bits 1 and 2 give distinct codes for A, C, G and T. Only the tail
+// must preserve alphabetic order; the head is a direct addressing key.
+uint32_t seedHeadKey(const char* text, unsigned length) noexcept {
+    uint32_t key = 0;
+    for (unsigned i = 0; i < length; ++i) {
+        key = (key << 2) | ((static_cast<unsigned char>(text[i]) >> 1) & 3U);
+    }
+    return key;
+}
+
+uint16_t canonicalTailTag(const char* text) noexcept {
+    uint32_t key = 0;
+    for (unsigned i = 0; i < kSeedTailLength; ++i) {
+        const unsigned bits = (static_cast<unsigned char>(text[i]) >> 1) & 3U;
+        key = (key << 2) | (bits ^ (bits >> 1));
+    }
+    return static_cast<uint16_t>(2 * key + 1);
+}
+
+uint16_t referenceTailTag(const char* text, size_t available) noexcept {
+    uint32_t key = 0;
+    for (unsigned i = 0; i < kSeedTailLength; ++i) {
+        const auto c = i < available ? static_cast<unsigned char>(text[i]) : 0U;
+        if (!isSaCanonicalBase(static_cast<char>(c))) {
+            // Even tags place a short or noncanonical suffix between the two
+            // bounding DNA words. No canonical query can match an even tag.
+            const unsigned below = (c > 'A') + (c > 'C') + (c > 'G') + (c > 'T');
+            return static_cast<uint16_t>(((key * 4 + below) <<
+                (2 * (kSeedTailLength - i - 1))) * 2);
+        }
+        const unsigned bits = (c >> 1) & 3U;
+        key = (key << 2) | (bits ^ (bits >> 1));
+    }
+    return static_cast<uint16_t>(2 * key + 1);
+}
+
 template<class Coordinate>
 double buildCompleteLcp(const std::string& text,
     const RaMAxSuffixDetail::UninitializedBuffer<Coordinate>& suffix_array,
@@ -222,7 +260,7 @@ template<class Coordinate>
 double buildCaPsSaLcp(const std::string& text,
     RaMAxSuffixDetail::UninitializedBuffer<Coordinate>& suffix_array,
     RaMAxSuffixDetail::UninitializedBuffer<Coordinate>& lcp,
-    uint_t thread_count, const char* orientation) {
+    uint_t thread_count, const char* orientation, bool private_scheduler = false) {
     if (text.empty() || suffix_array.size() != text.size() ||
         lcp.size() != text.size()) {
         throw std::invalid_argument("CaPS requires complete output buffers");
@@ -232,28 +270,32 @@ double buildCaPsSaLcp(const std::string& text,
         throw std::runtime_error("Reference text exceeds CaPS coordinate width");
     }
 
-    const uint_t requested_threads = std::max<uint_t>(1, thread_count);
-    const std::string workers = std::to_string(requested_threads);
-    if (::setenv("PARLAY_NUM_THREADS", workers.c_str(), 1) != 0) {
-        throw std::runtime_error("Failed to configure CaPS worker count");
-    }
-    const size_t actual_workers = parlay::num_workers();
-    if (actual_workers != requested_threads) {
-        throw std::runtime_error(
-            "CaPS worker count was initialized to " +
-            std::to_string(actual_workers) + ", requested " + workers);
-    }
-
     const auto begin = std::chrono::steady_clock::now();
-    CaPS_SA::Suffix_Array<Coordinate> builder(text.data(),
-        static_cast<Coordinate>(text.size()), 0, 0,
-        suffix_array.data(), lcp.data());
-    builder.construct();
+    auto construct = [&] {
+        CaPS_SA::Suffix_Array<Coordinate> builder(text.data(),
+            static_cast<Coordinate>(text.size()), 0, 0,
+            suffix_array.data(), lcp.data());
+        builder.construct();
+    };
+    const uint_t requested_threads = std::max<uint_t>(1, thread_count);
+#ifdef PARLAY_USING_PARLAY_SCHEDULER
+    if (private_scheduler) {
+        parlay::execute_with_scheduler(static_cast<unsigned>(requested_threads), construct);
+    } else
+#endif
+    {
+        const std::string workers = std::to_string(requested_threads);
+        if (::setenv("PARLAY_NUM_THREADS", workers.c_str(), 1) != 0)
+            throw std::runtime_error("Failed to configure CaPS worker count");
+        if (parlay::num_workers() != requested_threads)
+            throw std::runtime_error("CaPS worker count does not match the requested count");
+        construct();
+    }
     const double seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - begin).count();
     spdlog::info(
         "CaPS SA+LCP built: orientation={}, symbols={}, workers={}, seconds={:.3f}",
-        orientation, text.size(), actual_workers, seconds);
+        orientation, text.size(), requested_threads, seconds);
     return seconds;
 }
 
@@ -445,6 +487,14 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
     }, fasta_manager);
     const bool use_caps_builder = !isFileSmallerThan(fasta_path, 1024);
     const bool legacy_caps_layout = fast_mode && use_caps_builder;
+    // Choose the parallel constructor independently of the historical
+    // sentinel and excluded-suffix convention fixed by the original FASTA.
+    bool parallel_medium = false;
+#ifdef PARLAY_USING_PARLAY_SCHEDULER
+    parallel_medium = !use_caps_builder && requested_threads >= 8 &&
+        forward_text.size() >= (size_t{1} << 24);
+#endif
+    const bool parallel_reverse = use_caps_builder || parallel_medium;
     if (legacy_caps_layout) forward_text.push_back('\0');
     if (forward_text.size() > std::numeric_limits<uint_t>::max()) {
         throw std::runtime_error("Reference is too large for RaMAx coordinates");
@@ -532,7 +582,7 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
         std::chrono::steady_clock::now() - reverse_begin).count();
 
     coordinates_are_64_bit = requires64BitCoordinates(
-        reverse_text.size(), use_caps_builder);
+        reverse_text.size(), parallel_reverse);
     const auto allocation_begin = std::chrono::steady_clock::now();
     if (coordinates_are_64_bit) {
         suffix_array_64.allocate(reverse_text.size());
@@ -551,10 +601,10 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
     double isa_seconds = 0.0;
     std::atomic<bool> invalid_suffix{false};
     if (coordinates_are_64_bit) {
-        if (use_caps_builder) {
+        if (parallel_reverse) {
             builder_seconds = buildCaPsSaLcp(reverse_text,
                 suffix_array_64, lcp_64, requested_threads,
-                "reverse-search");
+                "reverse-search", parallel_medium);
         } else {
             builder_seconds = buildDivsufsortSa(reverse_text,
                 suffix_array_64, "reverse-search");
@@ -574,15 +624,15 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
         }
         isa_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - isa_begin).count();
-        if (!use_caps_builder) {
+        if (!parallel_reverse) {
             lcp_seconds = buildCompleteLcp(reverse_text, suffix_array_64,
                 inverse_suffix_array_64, lcp_64, requested_threads);
         }
     } else {
-        if (use_caps_builder) {
+        if (parallel_reverse) {
             builder_seconds = buildCaPsSaLcp(reverse_text,
                 suffix_array_32, lcp_32, requested_threads,
-                "reverse-search");
+                "reverse-search", parallel_medium);
         } else {
             builder_seconds = buildDivsufsortSa(reverse_text,
                 suffix_array_32, "reverse-search");
@@ -602,7 +652,7 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
         }
         isa_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - isa_begin).count();
-        if (!use_caps_builder) {
+        if (!parallel_reverse) {
             lcp_seconds = buildCompleteLcp(reverse_text, suffix_array_32,
                 inverse_suffix_array_32, lcp_32, requested_threads);
         }
@@ -615,6 +665,7 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
 
     const auto prefix_begin = std::chrono::steady_clock::now();
     buildPrefixDirectory(requested_threads);
+    buildSeedDirectory(requested_threads);
     buildSeedFilter(requested_threads);
     const double prefix_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - prefix_begin).count();
@@ -623,11 +674,11 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
     const uint64_t coordinate_bytes = coordinates_are_64_bit ? 8 : 4;
     const uint64_t component_bytes =
         static_cast<uint64_t>(stored_suffix_count) * coordinate_bytes;
-    const uint64_t caps_workspace_estimate = use_caps_builder
+    const uint64_t caps_workspace_estimate = parallel_reverse
         ? 2 * component_bytes : 0;
     spdlog::info(
         "Suffix-array index built for {}: storage=memory-only, disk-cache=disabled, "
-        "disk-bytes=0, builder={}, threshold=1024MiB, logical-symbols={}, "
+        "disk-bytes=0, builder={}, legacy-layout-threshold=1024MiB, logical-symbols={}, "
         "text-symbols={}, stored-rows={}, sampling-rate=1, coordinates={} bit, "
         "SA-bytes={}, ISA-bytes={}, LCP-bytes={}, caps-workspace-estimate={}, "
         "LCP-source={}, suffix-links=enabled, prefix-k={}, SIMD-search={}, "
@@ -637,11 +688,11 @@ bool Suffix_Array_Index::buildIndex(FilePath output_path, bool fast_mode,
         "buffer-allocation-seconds={:.3f}, reverse-builder-seconds={:.3f}, "
         "lcp-seconds={:.3f}, isa-seconds={:.3f}, prefix-directory-seconds={:.3f}, "
         "total-index-build-seconds={:.3f}, peak-rss-bytes={}",
-        species_name, use_caps_builder ? "CaPS" : "divsufsort",
+        species_name, parallel_reverse ? "CaPS" : "divsufsort",
         total_size, text_size, stored_suffix_count,
         coordinates_are_64_bit ? 64 : 32, component_bytes, component_bytes,
         component_bytes, caps_workspace_estimate,
-        use_caps_builder ? "CaPS-joint" : "complete-Kasai",
+        parallel_reverse ? "CaPS-joint" : "complete-Kasai",
         kSaPrefixLength,
 #if defined(__SSE2__)
         "SSE2",
@@ -668,9 +719,13 @@ uint64_t Suffix_Array_Index::inverseAt(uint64_t position) const noexcept {
 }
 
 uint64_t Suffix_Array_Index::lcpAt(uint64_t row) const noexcept {
-    return coordinates_are_64_bit
-        ? lcp_64[static_cast<size_t>(row)]
-        : lcp_32[static_cast<size_t>(row)];
+    if (coordinates_are_64_bit) return lcp_64[static_cast<size_t>(row)];
+    const uint32_t value = lcp_32[static_cast<size_t>(row)];
+    if (!seed_head_length) return value;
+    const auto length = static_cast<uint16_t>(value);
+    if (length != std::numeric_limits<uint16_t>::max()) return length;
+    return std::lower_bound(long_lcps.begin(), long_lcps.end(), row,
+        [](const auto& entry, uint64_t key) { return entry.first < key; })->second;
 }
 
 bool Suffix_Array_Index::isExcludedReversePosition(
@@ -709,6 +764,94 @@ void Suffix_Array_Index::buildSeedFilter(uint_t thread_count) {
 bool Suffix_Array_Index::mayContainSeed(const char* query) const noexcept {
     const uint32_t bit = seedHash(query) >> seed_hash_shift;
     return (seed_filter[bit / 64] & (uint64_t{1} << (bit % 64))) != 0;
+}
+
+void Suffix_Array_Index::buildSeedDirectory(uint_t threads) {
+    seed_head_length = 0;
+    seed_heads.clear();
+    long_lcps.clear();
+    const uint64_t rows = stored_suffix_count;
+    if (rows < (1U << 19) || coordinates_are_64_bit ||
+        rows > std::numeric_limits<uint32_t>::max()) return;
+
+    unsigned head = 8;
+    while (head < 13 && (uint64_t{1} << (2 * (head + 1))) <= rows / 8) ++head;
+    constexpr uint64_t shard_size = 1U << 17;
+    const auto shards = static_cast<long long>((rows + shard_size - 1) / shard_size);
+    constexpr uint32_t saturated = std::numeric_limits<uint16_t>::max();
+    std::vector<size_t> exception_offsets(shards + 1, 0);
+    std::vector<uint8_t> starts_group(shards + 1, true);
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(threads))
+    for (long long shard = 0; shard < shards; ++shard) {
+        const uint64_t first = static_cast<uint64_t>(shard) * shard_size;
+        const uint64_t stop = std::min(rows, first + shard_size);
+        starts_group[shard] = first == 0 || lcp_32[first] < head;
+        exception_offsets[shard + 1] = std::count_if(
+            lcp_32.data() + first, lcp_32.data() + stop,
+            [](uint32_t length) { return length >= saturated; });
+    }
+    for (size_t i = 1; i < exception_offsets.size(); ++i)
+        exception_offsets[i] += exception_offsets[i - 1];
+    // For extremely repetitive references the raw LCP/ordinary search takes
+    // less space than maintaining an extensive overflow table.
+    if (exception_offsets.back() > rows / 128) return;
+    try {
+        seed_heads.resize(size_t{1} << (2 * head));
+        long_lcps.resize(exception_offsets.back());
+    } catch (const std::bad_alloc&) {
+        decltype(seed_heads){}.swap(seed_heads);
+        decltype(long_lcps){}.swap(long_lcps);
+        return;
+    }
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(threads))
+    for (long long shard = 0; shard < shards; ++shard) {
+        const uint64_t first = static_cast<uint64_t>(shard) * shard_size;
+        const uint64_t stop = std::min(rows, first + shard_size);
+        size_t next_exception = exception_offsets[shard];
+        for (uint64_t begin = first; begin < stop;) {
+            uint64_t end = begin + 1;
+            while (end < stop && lcp_32[end] >= head) ++end;
+            const uint64_t suffix = suffixAt(begin);
+            const char* prefix = reverse_text.data() + suffix;
+            const bool canonical = reverse_text.size() - suffix >= head &&
+                std::all_of(prefix, prefix + head, isSaCanonicalBase);
+            if (canonical) {
+                auto& bucket = seed_heads[seedHeadKey(prefix, head)];
+                // No reads of a neighbor shard during in-place packing. The
+                // global start and end of a bucket each have one writer.
+                if (begin != first || starts_group[shard]) bucket.begin = static_cast<uint32_t>(begin);
+                if (end != stop || starts_group[shard + 1]) bucket.end = static_cast<uint32_t>(end);
+            }
+            uint32_t tag = 0;
+            for (uint64_t row = begin; row < end; ++row) {
+                const uint32_t length = lcp_32[row];
+                if (canonical && (row == begin || length < head + kSeedTailLength)) {
+                    const uint64_t tail = suffixAt(row) + head;
+                    tag = referenceTailTag(reverse_text.data() + tail, reverse_text.size() - tail);
+                }
+                if (length >= saturated)
+                    long_lcps[next_exception++] = {static_cast<uint32_t>(row), length};
+                lcp_32[row] = (tag << 16) | std::min(length, saturated);
+            }
+            begin = end;
+        }
+    }
+    seed_head_length = head;
+}
+
+SAInterval Suffix_Array_Index::seedInterval(const char* query, SAInterval range) const noexcept {
+    const auto bucket = seed_heads[seedHeadKey(query, seed_head_length)];
+    const uint64_t first = std::max<uint64_t>(range.l, bucket.begin);
+    const uint64_t stop = std::min<uint64_t>(range.r, bucket.end);
+    if (first >= stop) return {};
+    const uint32_t tag = canonicalTailTag(query + seed_head_length);
+    const auto* words = lcp_32.data();
+    // Full words need not be sorted within a tag. The two tag boundaries
+    // partition the range regardless of the low (LCP) bits.
+    auto low = std::lower_bound(words + first, words + stop, tag << 16);
+    if (low == words + stop || (*low >> 16) != tag) return {};
+    auto high = std::lower_bound(low + 1, words + stop, (tag + 1) << 16);
+    return {static_cast<uint_t>(low - words), static_cast<uint_t>(high - words)};
 }
 
 void Suffix_Array_Index::buildPrefixDirectory(uint_t thread_count) {
@@ -832,28 +975,26 @@ Suffix_Array_Index::PrefixMatch Suffix_Array_Index::longestPrefix(
     }
 
     bool have_best = false;
-    uint64_t best_row = search_range.l;
+    uint64_t best_row = 0;
     uint_t best_length = 0;
-    const auto consider = [&](uint64_t row, uint_t& length,
-                              uint64_t& selected, bool& present) {
-        if (row < search_range.l || row >= search_range.r) return;
-        const uint_t candidate = static_cast<uint_t>(
-            compare_row(row, known_depth).lcp);
-        if (!present || candidate > length ||
-            (candidate == length && row < selected)) {
-            present = true;
-            length = candidate;
-            selected = row;
-        }
-    };
-    uint64_t candidate = lower;
-    while (candidate < search_range.r && isExcludedRow(candidate)) ++candidate;
-    consider(candidate, best_length, best_row, have_best);
-    candidate = lower;
-    while (candidate > search_range.l) {
-        --candidate;
-        if (!isExcludedRow(candidate)) {
-            consider(candidate, best_length, best_row, have_best);
+    // lower and lower - 1 were already compared by lower_bound whenever
+    // they are inside this range. Recompare only if exclusions move past them.
+    uint64_t row = lower;
+    while (row < search_range.r && isExcludedRow(row)) ++row;
+    if (row < search_range.r) {
+        best_row = row;
+        best_length = row == lower ? right_lcp : compare_row(row, known_depth).lcp;
+        have_best = true;
+    }
+    row = lower;
+    while (row > search_range.l) {
+        if (!isExcludedRow(--row)) {
+            const uint_t length = row + 1 == lower ? left_lcp : compare_row(row, known_depth).lcp;
+            if (!have_best || length >= best_length) {
+                best_row = row;
+                best_length = length;
+                have_best = true;
+            }
             break;
         }
     }
@@ -1001,7 +1142,13 @@ uint_t Suffix_Array_Index::findSubSeqAnchorsWithCursor(const char* query,
         return 1;
     }
 
-    if (known_depth == 0 && min_anchor_length >= kSaPrefixLength) {
+    const unsigned seed_length = seed_head_length + kSeedTailLength;
+    if (seed_head_length && min_anchor_length >= seed_length && known_depth < seed_length) {
+        if (query_length < seed_length) return 1;
+        search_range = seedInterval(query, search_range);
+        if (search_range.empty()) return 1;
+        known_depth = seed_length;
+    } else if (known_depth == 0 && min_anchor_length >= kSaPrefixLength) {
         size_t prefix_code = 0;
         if (!encodeSaPrefix(query, query_length, prefix_code)) return 1;
         const SAInterval prefix_range = prefix_directory[prefix_code];
@@ -1066,6 +1213,39 @@ uint_t Suffix_Array_Index::findSubSeqAnchors(const char* query,
         max_anchor_frequency, ref_global_cache, sampling_interval);
 }
 
+uint_t Suffix_Array_Index::uniqueAccurateAdvance(
+    const SearchCursor& cursor, uint_t minimum) const {
+    const uint_t length = cursor.raw_match_length;
+    minimum = std::max<uint_t>(1, minimum);
+    if (!cursor.reusable || cursor.interval.r - cursor.interval.l != 1 ||
+        length <= minimum || length - minimum <= 1) return 1;
+
+    const uint64_t position = suffixAt(cursor.interval.l);
+    uint_t shift = length - minimum;
+    const auto excluded = std::upper_bound(excluded_reverse_positions.begin(),
+        excluded_reverse_positions.end(), position);
+    if (excluded != excluded_reverse_positions.end() && *excluded - position <= shift) {
+        shift = static_cast<uint_t>(*excluded - position - 1);
+    }
+    if (position >= total_size || shift >= total_size - position) return 1;
+
+    // A unique suffix of this match makes every longer substring ending
+    // there unique too. Its right mismatch (or query end) stays fixed, so
+    // all those one-base probes would report the same original start. Test
+    // the full SA, including excluded rows; a tie takes the ordinary path.
+    while (shift > 1) {
+        const uint64_t row = inverseAt(position + shift);
+        const uint_t remaining = length - shift;
+        if ((row == 0 || lcpAt(row) < remaining) &&
+            (row + 1 == stored_suffix_count || lcpAt(row + 1) < remaining)) {
+            return shift;
+        }
+        // A shorter jump is often unique even when the tail is repetitive.
+        shift /= 2;
+    }
+    return 1;
+}
+
 MatchVec2DPtr Suffix_Array_Index::findAnchorsImpl(
     ChrIndex query_chr_index, std::string query, SearchMode search_mode,
     Strand strand, bool allow_MEM, uint_t query_offset,
@@ -1089,13 +1269,26 @@ MatchVec2DPtr Suffix_Array_Index::findAnchorsImpl(
     uint_t searchable_end = 0;
     SearchCursor cursor;
 
+    RegionVec regions;
     while (total_length < query_length) {
         if (total_length >= searchable_end) {
             searchable_end = total_length;
             while (searchable_end < query_length &&
                    isSaCanonicalBase(query[searchable_end])) ++searchable_end;
         }
-        RegionVec regions;
+        regions.clear();
+        const uint_t available = searchable_end - total_length;
+        if (search_mode != FAST_SEARCH && !cursor.reusable && !seed_filter.empty() &&
+            min_anchor_length > kFilterSeedLength && available >= min_anchor_length) {
+            // A missing 16-mer at offset d is part of every minimum-length
+            // window starting from 0 through d, provided d + 16 <= minimum.
+            const uint_t offset = std::min<uint_t>(min_anchor_length - kFilterSeedLength, 32);
+            if (!mayContainSeed(query.data() + total_length + offset)) {
+                total_length += offset + 1;
+                shift_from_previous = 0;
+                continue;
+            }
+        }
         const uint_t match_length = findSubSeqAnchorsWithCursor(
             query.c_str() + total_length, searchable_end - total_length,
             shift_from_previous, &cursor, allow_MEM, regions,
@@ -1136,6 +1329,9 @@ MatchVec2DPtr Suffix_Array_Index::findAnchorsImpl(
         } else if (search_mode == ACCURATE_SEARCH) {
             advance = chooseAccurateSearchAdvance(match_length,
                 regions.size(), accurate_skip_threshold);
+            if (advance == 1 && regions.size() == 1) {
+                advance = uniqueAccurateAdvance(cursor, min_anchor_length);
+            }
         }
         shift_from_previous = advance;
         total_length += advance;
