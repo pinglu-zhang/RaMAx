@@ -193,10 +193,14 @@ public:
     PreparedExportInput(
         std::filesystem::path spool_path,
         std::vector<PreparedRecordIndex> records,
-        std::vector<PreparedManagerSequence> manager_sequences)
+        std::vector<PreparedManagerSequence> manager_sequences,
+        int parallel_threads)
         : spool_path_(std::move(spool_path)),
           records_(std::move(records)),
-          manager_sequences_(std::move(manager_sequences)) {}
+          manager_sequences_(std::move(manager_sequences)),
+          parallel_threads_(parallel_threads) {}
+
+    int parallelThreads() const noexcept { return parallel_threads_; }
 
     ~PreparedExportInput() {
         std::error_code error;
@@ -255,6 +259,7 @@ private:
     std::filesystem::path spool_path_;
     std::vector<PreparedRecordIndex> records_;
     std::vector<PreparedManagerSequence> manager_sequences_;
+    int parallel_threads_;
     mutable std::atomic<bool> disjoint_common_runs_{false};
     mutable std::mutex common_run_cache_mutex_;
     mutable std::optional<PreparedCommonRunCache> common_run_cache_;
@@ -713,6 +718,10 @@ public:
             return DnaView(std::string_view{});
         }
 
+        if (mapped_dna_) {
+            const auto bases = mapped_dna_->getData(offset, length);
+            return DnaView(std::string_view(bases.data(), bases.size()));
+        }
         constexpr uint64_t kCacheBlockBytes =
             4ULL * 1024ULL * 1024ULL;
         const uint64_t last = offset + length - 1;
@@ -790,6 +799,16 @@ public:
         if (!input) {
             throw std::runtime_error(
                 "Cannot open compacted external HAL run DNA");
+        }
+        if (bytes != 0) {
+            try {
+                mapped_dna_ = std::make_unique<SeqPro::MemoryMapper>(path);
+            } catch (const SeqPro::FileException&) {
+                // Small address spaces can still use the bounded block reader.
+            }
+            if (mapped_dna_ && mapped_dna_->getFileSize() != bytes) {
+                throw std::runtime_error("Compacted HAL DNA spool length changed");
+            }
         }
         external_dna_path_ = path;
         external_dna_bytes_ = bytes;
@@ -968,6 +987,7 @@ private:
     size_t dna_capacity_bytes_ = 0;
     bool external_dna_active_ = false;
 
+    std::unique_ptr<SeqPro::MemoryMapper> mapped_dna_;
     std::filesystem::path external_dna_path_;
     uint64_t external_dna_bytes_ = 0;
     mutable std::ifstream external_dna_input_;
@@ -1811,7 +1831,8 @@ struct NodeRun {
     uint64_t run_id = 0;
     OccurrenceId first_occurrence = 0;
     uint32_t occurrence_count = 0;
-    std::string dna;
+    uint32_t dna_length = 0;
+    uint64_t dna_offset = 0;
 };
 
 struct ChildRunCopies {
@@ -1848,21 +1869,41 @@ struct NodeModel {
     OccurrenceId first_occurrence = 0;
     std::vector<ModelOccurrence> occurrences;
     std::vector<NodeRun> runs;
+    std::string run_dna;
     std::vector<uint32_t> run_index_by_id;
     ChildRunCopyMap parent_copy_by_child_run;
     std::vector<TerminalEndSupport> terminal_ends;
-    // False only for short-lived ancestry inputs. Such a model retains every
-    // structural field and per-run DNA, but must never be emitted or stored.
+    // Only projected models and the root need assembled scaffold DNA.
     bool has_materialized_sequence_dna = true;
-    // Cleared only after projected children are persisted. Native emission uses
-    // assembled sequence DNA and run placements, not the per-run consensus.
     bool has_materialized_run_dna = true;
+
+    std::string_view runDNA(const NodeRun& run) const {
+        if (!has_materialized_run_dna || run.dna_offset > run_dna.size() ||
+            run.dna_length > run_dna.size() - run.dna_offset) {
+            throw std::runtime_error("HAL consensus slice is outside its model");
+        }
+        return std::string_view(run_dna).substr(run.dna_offset, run.dna_length);
+    }
 };
 
 enum class NodeModelLoadMode {
-    FULL,
-    ANCESTRY_INPUT
+    ANCESTRY_INPUT, PROJECTION_INPUT, EMISSION_PARENT
 };
+
+void appendPlacedDNA(std::string& output, std::string_view bases, bool forward) {
+    if (forward) {
+        output.append(bases);
+    } else {
+        const size_t begin = output.size();
+        if (bases.size() > output.max_size() - begin) {
+            throw std::length_error("HAL scaffold exceeds addressable storage");
+        }
+        output.resize(begin + bases.size());
+        std::transform(bases.rbegin(), bases.rend(), output.begin() + begin,
+            [](unsigned char base) { return BASE_COMPLEMENT[base]; });
+    }
+}
+
 template <typename T>
 void writePreparedVector(
     std::ostream& output,
@@ -1911,13 +1952,10 @@ std::vector<T> readPreparedVector(std::istream& input) {
 void writeNodeModel(
     std::ostream& output,
     const NodeModel& model) {
-    if (!model.has_materialized_sequence_dna ||
-        !model.has_materialized_run_dna) {
-        throw std::logic_error(
-            "Cannot store an incomplete HAL node model");
-    }
-    constexpr uint32_t kModelVersion = 1;
+    constexpr uint32_t kModelVersion = 2;
     writePreparedPod(output, kModelVersion);
+    writePreparedPod(output, static_cast<uint8_t>(model.has_materialized_sequence_dna));
+    writePreparedPod(output, static_cast<uint8_t>(model.has_materialized_run_dna));
     writePreparedString(output, model.genome_name);
     writePreparedPod(
         output,
@@ -1931,15 +1969,8 @@ void writeNodeModel(
     }
     writePreparedPod(output, model.first_occurrence);
     writePreparedVector(output, model.occurrences);
-    writePreparedPod(
-        output,
-        static_cast<uint64_t>(model.runs.size()));
-    for (const auto& run : model.runs) {
-        writePreparedPod(output, run.run_id);
-        writePreparedPod(output, run.first_occurrence);
-        writePreparedPod(output, run.occurrence_count);
-        writePreparedString(output, run.dna);
-    }
+    writePreparedVector(output, model.runs);
+    writePreparedString(output, model.run_dna);
     writePreparedVector(output, model.run_index_by_id);
     writePreparedPod(
         output,
@@ -1978,15 +2009,21 @@ NodeModel readNodeModel(
     std::istream& input,
     NodeModelLoadMode load_mode,
     uint64_t record_end) {
-    constexpr uint32_t kModelVersion = 1;
+    constexpr uint32_t kModelVersion = 2;
     if (readPreparedPod<uint32_t>(input) !=
         kModelVersion) {
         throw std::runtime_error(
             "Disk-backed HAL model has an unsupported version");
     }
     NodeModel model;
-    model.has_materialized_sequence_dna =
-        load_mode == NodeModelLoadMode::FULL;
+    const bool stored_sequence_dna = readPreparedPod<uint8_t>(input) != 0;
+    const bool stored_run_dna = readPreparedPod<uint8_t>(input) != 0;
+    model.has_materialized_sequence_dna = load_mode == NodeModelLoadMode::EMISSION_PARENT;
+    model.has_materialized_run_dna = !model.has_materialized_sequence_dna;
+    if ((model.has_materialized_sequence_dna && !stored_sequence_dna) ||
+        (model.has_materialized_run_dna && !stored_run_dna)) {
+        throw std::runtime_error("Incomplete HAL model for requested operation");
+    }
     model.genome_name = readPreparedString(input);
     const uint64_t sequence_count =
         readPreparedPod<uint64_t>(input);
@@ -2004,7 +2041,7 @@ NodeModel readNodeModel(
         SequenceModel sequence;
         sequence.seq_name =
             readPreparedString(input);
-        if (load_mode == NodeModelLoadMode::FULL) {
+        if (model.has_materialized_sequence_dna) {
             sequence.dna =
                 readPreparedString(input);
         } else {
@@ -2026,27 +2063,12 @@ NodeModel readNodeModel(
         readPreparedPod<OccurrenceId>(input);
     model.occurrences =
         readPreparedVector<ModelOccurrence>(input);
-    const uint64_t run_count =
-        readPreparedPod<uint64_t>(input);
-    if (run_count >
-        static_cast<uint64_t>(
-            std::numeric_limits<size_t>::max())) {
-        throw std::overflow_error(
-            "Disk-backed HAL run count exceeds addressable storage");
-    }
-    model.runs.reserve(static_cast<size_t>(run_count));
-    for (uint64_t index = 0;
-         index < run_count;
-         ++index) {
-        NodeRun run;
-        run.run_id =
-            readPreparedPod<uint64_t>(input);
-        run.first_occurrence =
-            readPreparedPod<OccurrenceId>(input);
-        run.occurrence_count =
-            readPreparedPod<uint32_t>(input);
-        run.dna = readPreparedString(input);
-        model.runs.push_back(std::move(run));
+    model.runs = readPreparedVector<NodeRun>(input);
+    if (model.has_materialized_run_dna) {
+        model.run_dna = readPreparedString(input);
+        for (const auto& run : model.runs) model.runDNA(run);
+    } else {
+        skipPreparedString(input, record_end);
     }
     model.run_index_by_id =
         readPreparedVector<uint32_t>(input);
@@ -2070,7 +2092,7 @@ NodeModel readNodeModel(
             readPreparedVector<ChildRunCopies>(input);
         table.values =
             readPreparedVector<uint32_t>(input);
-        if (load_mode == NodeModelLoadMode::FULL) {
+        if (load_mode != NodeModelLoadMode::ANCESTRY_INPUT) {
             table.indexDenseRuns();
         }
         model.parent_copy_by_child_run.push_back(
@@ -4935,6 +4957,7 @@ void checkManagerSequenceLengths(
 }
 
 struct MafReblockedRow {
+    size_t last_run_start = std::numeric_limits<size_t>::max();
     uint32_t row_ordinal = 0;
     std::string leaf_name;
     std::string chr_name;
@@ -5043,10 +5066,6 @@ void appendMafRun(
             run_length,
             '-');
     }
-    std::unordered_set<size_t>
-        used_rows;
-    used_rows.reserve(
-        run.leaf_spans.size());
     for (const auto& span :
          run.leaf_spans) {
         if (span.length != run_length ||
@@ -5075,8 +5094,7 @@ void appendMafRun(
             block.row_indices.end()) {
             for (const size_t candidate :
                  row_it->second) {
-                if (used_rows.count(
-                        candidate) == 0 &&
+                if (block.rows[candidate].last_run_start != old_width &&
                     mafRowContinues(
                         block.rows[candidate],
                         span,
@@ -5123,15 +5141,11 @@ void appendMafRun(
             block.rows.push_back(std::move(row));
             block.row_indices[row_key].push_back(
                 row_index);
-            used_rows.insert(
-                row_index);
+            block.rows[row_index].last_run_start = old_width;
             continue;
         }
-        used_rows.insert(
-            row_index);
-
-        auto& row =
-            block.rows[row_index];
+        auto& row = block.rows[row_index];
+        row.last_run_start = old_width;
         const auto dna = spanDNA(span);
         std::copy(
             dna.begin(),
@@ -5442,33 +5456,101 @@ void exportCanonicalMafImpl(
     size_t emitted_blocks = 0;
     size_t reblocked_groups = 0;
     size_t isolated_overlap_runs = 0;
-    auto run = runs.cbegin();
-    while (run != runs.cend()) {
-        auto group_end = std::next(run);
-        if (run->source_block_ids.size() == 1) {
-            while (
-                group_end != runs.cend() &&
-                group_end->source_block_ids ==
-                    run->source_block_ids) {
-                ++group_end;
-            }
+    // Bound the extra per-worker MAF text by a conservative upper bound:
+    // even if every span opens a new row, each row covers at most the group's
+    // full column width. An oversized group streams once in output order.
+    constexpr size_t budget = 16 * 1024 * 1024;
+    size_t name_width = 20;
+    for (size_t id = 0; id < run_storage.identityCount(); ++id) {
+        name_width = std::max(name_width, run_storage.identity(static_cast<uint32_t>(id)).size());
+    }
+    const size_t line_overhead = std::min(name_width, budget) + 128;
+    struct Batch { size_t first, end; bool stream; };
+    std::vector<Batch> batches;
+    std::vector<size_t> starts;
+    size_t batch_first = 0, batch_bytes = 0;
+    for (size_t i = 0; i < runs.size();) {
+        size_t end = i + 1;
+        if (runs[i].source_block_ids.size() == 1) {
+            while (end < runs.size() && runs[end].source_block_ids == runs[i].source_block_ids) ++end;
             ++reblocked_groups;
         } else {
             ++isolated_overlap_runs;
         }
-        emitted_blocks +=
-            emitReblockedMafRuns(
-                output,
-                run,
-                group_end,
-                seqpro_managers,
-                pairwise_mode);
-        if (!output) {
-            throw std::runtime_error(
-                "Failed writing temporary MAF output");
+        size_t width = 0, spans = 0;
+        for (size_t j = i; j < end; ++j) {
+            width = std::min(budget, width + std::min<size_t>(budget, runs[j].col_end - runs[j].col_beg));
+            spans = std::min(budget, spans + std::min(budget, runs[j].leaf_spans.size()));
         }
-        run = group_end;
+        const size_t per_row = width + line_overhead;
+        const size_t bytes = (spans > budget / per_row) ? budget + 1 : spans * per_row;
+        const size_t group = starts.size();
+        starts.push_back(i);
+        if (batch_first < group && bytes > budget - batch_bytes) {
+            batches.push_back({batch_first, group, false});
+            batch_first = group;
+            batch_bytes = 0;
+        }
+        if (bytes > budget) {
+            batches.push_back({group, group + 1, true});
+            batch_first = group + 1;
+            batch_bytes = 0;
+        } else {
+            batch_bytes += bytes;
+        }
+        i = end;
     }
+    if (batch_first < starts.size()) batches.push_back({batch_first, starts.size(), false});
+    starts.push_back(runs.size());
+
+    auto render = [&](const Batch& batch, std::ostream& stream) {
+        size_t count = 0;
+        for (size_t i = batch.first; i < batch.end; ++i) {
+            count += emitReblockedMafRuns(stream, runs.begin() + starts[i], runs.begin() + starts[i + 1],
+                                          seqpro_managers, pairwise_mode);
+        }
+        if (!stream) throw std::runtime_error("Failed writing temporary MAF output");
+        return count;
+    };
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+    std::atomic<bool> failed{false};
+    const auto fail = [&] {
+        std::lock_guard lock(failure_mutex);
+        if (!failure) failure = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+    };
+    const int threads = prepared.parallelThreads();
+#pragma omp parallel for ordered schedule(dynamic, 1) num_threads(threads)
+    for (int64_t i = 0; i < static_cast<int64_t>(batches.size()); ++i) {
+        const Batch& batch = batches[i];
+        const bool direct = batch.stream || threads == 1;
+        size_t count = 0;
+        std::string text;
+        try {
+            if (!direct && !failed.load(std::memory_order_relaxed)) {
+                std::ostringstream stream(std::ios::out | std::ios::binary);
+                count = render(batch, stream);
+                text = std::move(stream).str();
+            }
+        } catch (...) {
+            fail();
+        }
+#pragma omp ordered
+        {
+            try {
+                if (!failed.load(std::memory_order_relaxed)) {
+                    if (direct) count = render(batch, output);
+                    else output.write(text.data(), static_cast<std::streamsize>(text.size()));
+                    if (!output) throw std::runtime_error("Failed writing temporary MAF output");
+                    emitted_blocks += count;
+                }
+            } catch (...) {
+                fail();
+            }
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
     output.close();
     if (!output) {
         throw std::runtime_error(
@@ -5620,6 +5702,59 @@ std::string buildConsensusDNAImpl(
     return consensus;
 }
 
+// In a binary tree the same two branch weights apply to millions of columns.
+// Tabulate the scalar caller's exact decisions for the five base categories
+// in both masking states, including its ordering of tied votes.
+class BinaryConsensusTable {
+public:
+    BinaryConsensusTable(double first, double second, double threshold)
+        : first_(first), second_(second) {
+        constexpr std::string_view states = "ACGTNacgtn";
+        std::array<uint8_t, 256> codes{};
+        for (unsigned byte = 0; byte < codes.size(); ++byte) {
+            const auto pos = states.substr(0, 4).find(static_cast<char>(std::toupper(byte)));
+            codes[byte] = static_cast<uint8_t>(
+                (pos == std::string_view::npos ? 4 : pos) + (std::islower(byte) ? 5 : 0));
+        }
+        std::array<char, 100> pair_calls{};
+        std::array<char, 10> single_calls{};
+        for (size_t i = 0; i < states.size(); ++i) {
+            const auto a = states.substr(i, 1);
+            single_calls[i] = buildConsensusDNAImpl<std::string_view>({{a, 1.0}}, 1, threshold)[0];
+            for (size_t j = 0; j < states.size(); ++j) {
+                pair_calls[10*i+j] = buildConsensusDNAImpl<std::string_view>(
+                    {{a, first}, {states.substr(j, 1), second}}, 1, threshold)[0];
+            }
+        }
+        for (size_t i = 0; i < codes.size(); ++i) {
+            single_[i] = single_calls[codes[i]];
+            for (size_t j = 0; j < codes.size(); ++j)
+                pair_[256*i+j] = pair_calls[10*codes[i]+codes[j]];
+        }
+    }
+
+    bool write(const std::vector<std::pair<RunStorage::DnaView, double>>& donors,
+               char* out, size_t length) const {
+        if (donors.size() == 1 && donors[0].first.size() >= length &&
+            donors[0].second > 0 && std::isfinite(donors[0].second)) {
+            const char* a = donors[0].first.data();
+            for (size_t i = 0; i < length; ++i) out[i] = single_[static_cast<unsigned char>(a[i])];
+            return true;
+        }
+        if (donors.size() != 2 || donors[0].second != first_ || donors[1].second != second_ ||
+            donors[0].first.size() < length || donors[1].first.size() < length) return false;
+        const auto* a = reinterpret_cast<const unsigned char*>(donors[0].first.data());
+        const auto* b = reinterpret_cast<const unsigned char*>(donors[1].first.data());
+        for (size_t i = 0; i < length; ++i) out[i] = pair_[256*a[i]+b[i]];
+        return true;
+    }
+
+private:
+    double first_, second_;
+    std::array<char, 256> single_;
+    std::array<char, 65536> pair_;
+};
+
 class CactusZScorePrecompute {
 public:
     CactusZScorePrecompute(
@@ -5718,7 +5853,7 @@ std::vector<EdgeSupport> collectAdjacencySupport(
     size_t maximum_run_length = 0;
     for (const auto& model_run : model.runs) {
         maximum_run_length =
-            std::max(maximum_run_length, model_run.dna.size());
+            std::max<size_t>(maximum_run_length, model_run.dna_length);
         if (maximum_run_length >= cache_work_budget) {
             break;
         }
@@ -6326,6 +6461,63 @@ std::vector<TerminalEndSupport> buildTerminalEndSupport(
 }
 
 
+// With at most three child contexts and one copy per child, two supported
+// ancestral copies are impossible: each copy needs two distinct witnesses.
+// Certify the actual paths before bypassing the general context sort.
+bool buildSingleCopyMappings(
+    const TreeMeta& tree, int node_id, const std::vector<uint64_t>& candidate_runs,
+    const std::unordered_map<int, NodeModel>& children,
+    const std::unordered_map<std::string, std::vector<LeafOccurrence>>& leaf_paths,
+    NodeModel& model) {
+    auto child_ids = tree.nodes[node_id].children;
+    if (child_ids.size() > 3) return false;
+    std::sort(child_ids.begin(), child_ids.end());
+    std::vector<uint8_t> seen(model.run_index_by_id.size(), 0);
+    std::array<size_t, 3> counts{};
+    for (size_t index = 0; index < child_ids.size(); ++index) {
+        const int child = child_ids[index];
+        const auto bit = static_cast<uint8_t>(1U << index);
+        auto record = [&](const auto& occurrence) {
+            if (occurrence.copy_index || occurrence.run_id >= seen.size() ||
+                (seen[occurrence.run_id] & bit)) return false;
+            seen[occurrence.run_id] |= bit;
+            ++counts[index];
+            return true;
+        };
+        if (tree.nodes[child].is_leaf) {
+            const auto path = leaf_paths.find(tree.nodes[child].name);
+            if (path == leaf_paths.end()) continue;
+            for (const auto& occurrence : path->second)
+                if (!record(occurrence)) return false;
+        } else {
+            const auto found = children.find(child);
+            if (found == children.end()) continue;
+            for (const auto& sequence : found->second.sequences)
+                for (const auto& occurrence : sequence.path)
+                    if (!record(occurrence)) return false;
+        }
+    }
+    for (size_t index = 0; index < child_ids.size(); ++index) {
+        auto& table = model.parent_copy_by_child_run.emplace_back();
+        table.child_id = child_ids[index];
+        table.runs.reserve(counts[index]);
+        const auto bit = static_cast<uint8_t>(1U << index);
+        for (uint64_t run_id : candidate_runs) {
+            if (run_id >= seen.size())
+                throw std::runtime_error("HAL normalized run id outside the dense domain");
+            if (seen[run_id] & bit) {
+                table.runs.push_back({run_id, static_cast<uint32_t>(table.runs.size()), 1});
+            }
+        }
+        table.values.assign(table.runs.size(), 0);
+    }
+    for (uint64_t run_id : candidate_runs) {
+        model.run_index_by_id.at(run_id) = static_cast<uint32_t>(model.runs.size());
+        model.runs.push_back({run_id, 0, 1, 0, 0});
+    }
+    return true;
+}
+
 NodeModel buildNodeModel(
     int node_id,
     const TreeMeta& tree,
@@ -6371,7 +6563,7 @@ NodeModel buildNodeModel(
         kMissingDenseIndex);
     model.runs.reserve(candidate_runs.size());
 
-    {
+    if (!buildSingleCopyMappings(tree, node_id, candidate_runs, prior_models, leaf_paths, model)) {
         using ContextToken =
             std::tuple<uint8_t, uint64_t, uint8_t>;
         using ContextSignature =
@@ -6877,6 +7069,22 @@ NodeModel buildNodeModel(
               });
 
     auto run_dna_begin = Clock::now();
+    size_t total_dna = 0;
+    for (auto& model_run : model.runs) {
+        const auto& run = columnRunById(runs, model_run.run_id);
+        const auto length = run.col_end - run.col_beg;
+        if (length > model.run_dna.max_size() - total_dna)
+            throw std::length_error("HAL ancestor consensus exceeds addressable storage");
+        model_run.dna_offset = total_dna;
+        model_run.dna_length = length;
+        total_dna += length;
+    }
+    model.run_dna.resize(total_dna);
+    std::optional<BinaryConsensusTable> consensus_table;
+    if (child_inputs.size() == 2) {
+        consensus_table.emplace(child_inputs[0].weight, child_inputs[1].weight,
+                                config.consensus_threshold);
+    }
     std::exception_ptr consensus_failure;
     std::mutex consensus_failure_mutex;
     const int consensus_threads = static_cast<int>(std::min<size_t>(
@@ -6934,7 +7142,7 @@ NodeModel buildNodeModel(
                         const NodeRun* child_run =
                             findNodeRun(*child.internal_model, model_run.run_id);
                         if (child_run != nullptr) {
-                            best.dna = child_run->dna;
+                            best.dna = child.internal_model->runDNA(*child_run);
                         }
                     }
                     if (!best.dna.empty()) {
@@ -6955,11 +7163,18 @@ NodeModel buildNodeModel(
                             1.0);
                     }
                 }
-                model_run.dna =
-                    buildConsensusDNAImpl(
-                        donors,
-                        run.col_end - run.col_beg,
-                        config.consensus_threshold);
+                if (consensus_table && consensus_table->write(donors,
+                        model.run_dna.data() + model_run.dna_offset, model_run.dna_length)) {
+                    continue;
+                }
+                auto consensus = buildConsensusDNAImpl(
+                    donors, model_run.dna_length, config.consensus_threshold);
+                if (consensus.size() > model_run.dna_length) {
+                    throw std::logic_error("HAL consensus exceeds its alignment column run");
+                }
+                std::copy(consensus.begin(), consensus.end(),
+                    model.run_dna.begin() + model_run.dna_offset);
+                model_run.dna_length = static_cast<uint32_t>(consensus.size());
             } catch (...) {
                 std::lock_guard<std::mutex> lock(consensus_failure_mutex);
                 if (!consensus_failure) {
@@ -7095,6 +7310,9 @@ NodeModel buildNodeModel(
         model.occurrences.size();
 
     auto sequence_materialize_begin = Clock::now();
+    // Non-root scaffolds will be projected before their first emission.
+    // Their paths, joins and placements suffice to build the parent.
+    model.has_materialized_sequence_dna = node_id == tree.root_id;
     model.sequences.reserve(assembly.sequences.size());
     size_t scaffold_index = 0;
     for (const auto& assembled_sequence : assembly.sequences) {
@@ -7109,20 +7327,23 @@ NodeModel buildNodeModel(
         }
         const size_t occurrence_count =
             assembled_sequence.path.size();
-        size_t dna_size = 0;
-        for (OccurrenceId occurrence_id :
-             assembled_sequence.path) {
-            const auto& occurrence =
-                modelOccurrence(model, occurrence_id);
-            dna_size +=
-                model.runs[occurrence.run_index]
-                    .dna.size();
+        if (model.has_materialized_sequence_dna) {
+            size_t dna_size = 0;
+            const auto add_size = [&](size_t length) {
+                if (length > sequence.dna.max_size() - dna_size) {
+                    throw std::length_error("HAL scaffold exceeds addressable storage");
+                }
+                dna_size += length;
+            };
+            for (OccurrenceId id : assembled_sequence.path) {
+                add_size(model.runs[modelOccurrence(model, id).run_index].dna_length);
+            }
+            for (const auto& join : assembled_sequence.joins) {
+                add_size(join.gap_length);
+            }
+            sequence.dna.reserve(dna_size);
         }
-        sequence.joins =
-            assembled_sequence.joins;
-        for (const auto& join : assembled_sequence.joins) {
-            dna_size += join.gap_length;
-        }
+        sequence.joins = assembled_sequence.joins;
         sequence.path.reserve(occurrence_count);
         const size_t nonzero_gap_count =
             static_cast<size_t>(std::count_if(
@@ -7132,7 +7353,6 @@ NodeModel buildNodeModel(
                     return join.gap_length != 0;
                 }));
         sequence.gaps.reserve(nonzero_gap_count);
-        sequence.dna.reserve(dna_size);
         uint64_t cursor = 0;
         for (size_t occurrence_index = 0;
              occurrence_index <
@@ -7146,7 +7366,7 @@ NodeModel buildNodeModel(
                 if (gap_length != 0) {
                     sequence.gaps.push_back(
                         SequenceGap{cursor, gap_length});
-                    sequence.dna.append(gap_length, 'N');
+                    if (model.has_materialized_sequence_dna) sequence.dna.append(gap_length, 'N');
                     cursor += gap_length;
                 }
             }
@@ -7163,10 +7383,9 @@ NodeModel buildNodeModel(
                 const bool forward =
                     assembly.forward_by_occurrence.at(
                         occurrence_id);
-                std::string dna =
-                    orientRunDNAForPlacement(
-                        node_run.dna,
-                        forward);
+                if (model.has_materialized_sequence_dna) {
+                    appendPlacedDNA(sequence.dna, model.runDNA(node_run), forward);
+                }
                 OrientedOccurrence occurrence{
                     occurrence_id,
                     run_id,
@@ -7185,10 +7404,9 @@ NodeModel buildNodeModel(
                 model_occurrence.start = cursor;
                 model_occurrence.length =
                     static_cast<uint32_t>(
-                        dna.size());
+                        node_run.dna_length);
                 model_occurrence.forward = forward;
-            sequence.dna += dna;
-            cursor += dna.size();
+            cursor += node_run.dna_length;
         }
         model.sequences.push_back(std::move(sequence));
     }
@@ -7767,7 +7985,7 @@ void projectInternalChildContainer(
                         "Projected child references an unknown run");
                 }
                 const size_t run_length =
-                    run->dna.size();
+                    run->dna_length;
                 if (dna_size >
                     std::numeric_limits<
                         size_t>::max() -
@@ -7893,10 +8111,7 @@ void projectInternalChildContainer(
                     throw std::runtime_error(
                         "Projected child references an unknown run");
                 }
-                std::string dna =
-                    orientRunDNAForPlacement(
-                        run->dna,
-                        occurrence.forward);
+                appendPlacedDNA(projected.dna, child_model.runDNA(*run), occurrence.forward);
                 auto& placement =
                     modelOccurrence(
                         child_model,
@@ -7918,13 +8133,12 @@ void projectInternalChildContainer(
                 placement.start = cursor;
                 placement.length =
                     static_cast<uint32_t>(
-                        dna.size());
+                        run->dna_length);
                 placement.forward =
                     occurrence.forward;
                 projected.path.push_back(
                     std::move(occurrence));
-                projected.dna += dna;
-                cursor += dna.size();
+                cursor += run->dna_length;
             }
         }
         if (projected.path.empty() ||
@@ -8344,87 +8558,71 @@ std::shared_ptr<const PreparedExportInput> prepareExportInput(
     }
 
     const TreeMeta leaf_tree = buildLeafOnlyTree(managers);
-    std::vector<PreparedRecordIndex> records;
-    records.reserve(blocks.size());
-    const size_t batch_size =
-        std::max<size_t>(
-            1,
-            static_cast<size_t>(parallel_threads) * 2);
-    for (size_t batch_begin = 0;
-         batch_begin < blocks.size();
-         batch_begin += batch_size) {
-        const size_t batch_end =
-            std::min(blocks.size(), batch_begin + batch_size);
-        std::vector<BlockPtr> live_blocks(
-            batch_end - batch_begin);
-        for (size_t index = batch_begin;
-             index < batch_end;
-             ++index) {
-            live_blocks[index - batch_begin] =
-                blocks[index].lock();
-        }
-        std::vector<std::optional<BlockMSA>> results(
-            live_blocks.size());
-        std::exception_ptr failure;
-        std::mutex failure_mutex;
-#pragma omp parallel for schedule(dynamic) num_threads(parallel_threads)
-        for (int64_t local_index = 0;
-             local_index <
-                 static_cast<int64_t>(live_blocks.size());
-             ++local_index) {
+    // Workers serialize independently and combine writes into contiguous
+    // chunks. Index slots retain the input order even if chunks finish in a
+    // different order, including for records with equal export sort keys.
+    std::vector<PreparedRecordIndex> records(blocks.size());
+    std::mutex spool_mutex;
+    std::mutex error_mutex;
+    std::atomic<bool> failed{false};
+    std::exception_ptr failure;
+    auto record_failure = [&] {
+        std::lock_guard lock(error_mutex);
+        if (!failure) failure = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+    };
+#pragma omp parallel num_threads(parallel_threads)
+    {
+        std::ostringstream buffer(std::ios::out | std::ios::binary);
+        std::vector<size_t> slots;
+        const auto flush = [&] {
+            if (slots.empty()) return;
+            const std::string bytes = std::move(buffer).str();
+            buffer.str(std::string{});
+            buffer.clear();
+            uint64_t offset;
+            {
+                std::lock_guard lock(spool_mutex);
+                const auto begin = output.tellp();
+                if (begin < 0) throw std::runtime_error("Cannot position prepared export input");
+                offset = static_cast<uint64_t>(static_cast<std::streamoff>(begin));
+                output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                if (!output) throw std::runtime_error("Failed writing prepared export input");
+            }
+            for (size_t slot : slots) records[slot].offset += offset;
+            slots.clear();
+        };
+#pragma omp for schedule(dynamic, 1) nowait
+        for (size_t index = 0; index < blocks.size(); ++index) {
+            if (failed.load(std::memory_order_relaxed)) continue;
             try {
-                const auto& block =
-                    live_blocks[
-                        static_cast<size_t>(local_index)];
-                if (!block) {
-                    continue;
-                }
-                BlockMSA msa =
-                    buildBlockMSA(
-                        block,
-                        leaf_tree,
-                        managers);
-                if (!msa.leaf_rows.empty()) {
-                    results[
-                        static_cast<size_t>(local_index)] =
-                        std::move(msa);
-                }
+                auto block = blocks[index].lock();
+                if (!block) continue;
+                auto msa = buildBlockMSA(block, leaf_tree, managers);
+                if (msa.leaf_rows.empty()) continue;
+                const auto begin = buffer.tellp();
+                writePreparedBlockMSA(buffer, msa);
+                const auto end = buffer.tellp();
+                if (begin < 0 || end <= begin)
+                    throw std::runtime_error("Cannot serialize prepared export record");
+                records[index] = {std::move(msa.order_key),
+                    static_cast<uint64_t>(static_cast<std::streamoff>(begin)),
+                    static_cast<uint64_t>(end - begin)};
+                slots.push_back(index);
+                if (end >= std::streamoff{1 << 20}) flush();
             } catch (...) {
-                std::lock_guard<std::mutex> lock(
-                    failure_mutex);
-                if (!failure) {
-                    failure = std::current_exception();
-                }
+                record_failure();
             }
         }
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-        for (auto& result : results) {
-            if (!result) {
-                continue;
-            }
-            const auto begin = output.tellp();
-            if (begin < 0) {
-                throw std::runtime_error(
-                    "Cannot position prepared export input");
-            }
-            writePreparedBlockMSA(output, *result);
-            const auto end = output.tellp();
-            if (end < begin) {
-                throw std::runtime_error(
-                    "Prepared export record size overflow");
-            }
-            records.push_back(
-                PreparedRecordIndex{
-                    result->order_key,
-                    static_cast<uint64_t>(
-                        static_cast<std::streamoff>(begin)),
-                    static_cast<uint64_t>(
-                        static_cast<std::streamoff>(
-                            end - begin))});
+        try {
+            if (!failed.load(std::memory_order_relaxed)) flush();
+        } catch (...) {
+            record_failure();
         }
     }
+    if (failure) std::rethrow_exception(failure);
+    records.erase(std::remove_if(records.begin(), records.end(),
+        [](const PreparedRecordIndex& record) { return record.size == 0; }), records.end());
     output.close();
     if (!output) {
         throw std::runtime_error(
@@ -8472,7 +8670,7 @@ std::shared_ptr<const PreparedExportInput> prepareExportInput(
         std::make_shared<PreparedExportInput>(
             spool_path,
             std::move(records),
-            std::move(layout));
+            std::move(layout), parallel_threads);
     spool_guard.committed = true;
     spdlog::info(
         "Prepared export input captured {} leaf MSAs in {} bytes "
@@ -9706,7 +9904,13 @@ PathCoverResult buildMaximumCardinalityWeightPathCoverDetailedImpl(
             run_ids.explicit_ids.begin(),
             run_ids.explicit_ids.end());
     }
-    std::sort(sorted_runs.begin(), sorted_runs.end(), run_less);
+    // Dense IDs are assigned as the parent walks its ordered column runs.
+    // Verify that the caller's order keys agree before using the arithmetic rank.
+    const bool dense_in_key_order = run_ids.isDense() &&
+        std::is_sorted(sorted_runs.begin(), sorted_runs.end(), run_less);
+    if (!dense_in_key_order) {
+        std::sort(sorted_runs.begin(), sorted_runs.end(), run_less);
+    }
     if (std::adjacent_find(sorted_runs.begin(), sorted_runs.end()) != sorted_runs.end()) {
         throw std::runtime_error("Duplicate run id in maximum-weight path cover");
     }
@@ -9743,17 +9947,15 @@ PathCoverResult buildMaximumCardinalityWeightPathCoverDetailedImpl(
         std::vector<uint32_t> dense_run_index;
         std::unordered_map<uint64_t, uint32_t>
             sparse_run_index;
-        if (use_dense_index) {
+        if (use_dense_index && !dense_in_key_order) {
             dense_run_index.assign(
                 static_cast<size_t>(
                     maximum_run_id - minimum_run_id + 1),
                 kMissingDenseIndex);
-        } else {
+        } else if (!use_dense_index) {
             sparse_run_index.reserve(sorted_runs.size());
         }
-        for (uint32_t index = 0;
-             index < run_count;
-             ++index) {
+        for (uint32_t index = 0; !dense_in_key_order && index < run_count; ++index) {
             if (use_dense_index) {
                 dense_run_index[
                     static_cast<size_t>(
@@ -9772,6 +9974,9 @@ PathCoverResult buildMaximumCardinalityWeightPathCoverDetailedImpl(
                     if (run_id < minimum_run_id ||
                         run_id > maximum_run_id) {
                         return std::nullopt;
+                    }
+                    if (dense_in_key_order) {
+                        return static_cast<uint32_t>(run_id - minimum_run_id);
                     }
                     const uint32_t value =
                         dense_run_index[
@@ -10219,22 +10424,81 @@ AncestralSequenceAssembly buildAncestralSequenceAssemblyImpl(
                     admissible_edges),
                 order_key_for,
                 nullptr);
-        std::sort(
-            admissible_edges.begin(),
-            admissible_edges.end(),
-            [&](EdgeIndex lhs,
-                EdgeIndex rhs) {
-                const EndPairKey lhs_ends =
-                    edge_ends(edges[lhs]);
-                const EndPairKey rhs_ends =
-                    edge_ends(edges[rhs]);
-                if (lhs_ends != rhs_ends) {
-                    return lhs_ends < rhs_ends;
+        assembly.forward_by_occurrence = std::move(paths.forward_by_occurrence);
+        const bool dense = occurrence_ids.isDense();
+        constexpr size_t no_evidence = std::numeric_limits<size_t>::max();
+        std::vector<size_t> best_by_previous;
+        if (dense) {
+            // The matching and its path order are already fixed. Index only
+            // their directed joins, then examine every admissible witness in
+            // original order (the old tie break for identical end pairs).
+            const auto first = occurrence_ids.dense_first;
+            const size_t count = occurrence_ids.dense_count;
+            const auto endpoint = [first](OccurrenceId id, bool right) {
+                return 2U * static_cast<uint32_t>(id - first) + unsigned(right);
+            };
+            std::vector<uint32_t> successor(2 * count, kMissingDenseIndex);
+            best_by_previous.assign(count, no_evidence);
+            for (const auto& path : paths.paths) {
+                for (size_t i = 1; i < path.size(); ++i) {
+                    const auto from = path[i - 1];
+                    const auto to = path[i];
+                    successor[endpoint(from, assembly.forward_by_occurrence.at(from))] =
+                        endpoint(to, !assembly.forward_by_occurrence.at(to));
                 }
-                return lhs < rhs;
-            });
-        assembly.forward_by_occurrence =
-            std::move(paths.forward_by_occurrence);
+            }
+            for (EdgeIndex index : admissible_edges) {
+                const auto& edge = edges[index];
+                if (!contains_occurrence(edge.from) || !contains_occurrence(edge.to)) continue;
+                auto a = endpoint(edge.from, edge.from_forward_to_canonical);
+                auto b = endpoint(edge.to, !edge.to_forward_to_canonical);
+                if (successor[a] != b) {
+                    if (successor[b] != a) continue;
+                    std::swap(a, b);
+                }
+                size_t& best = best_by_previous[a / 2U];
+                if (best == no_evidence || evidence_is_better(edge, edges[best])) best = index;
+            }
+        } else {
+            std::sort(
+                admissible_edges.begin(),
+                admissible_edges.end(),
+                [&](EdgeIndex lhs,
+                    EdgeIndex rhs) {
+                    const EndPairKey lhs_ends =
+                        edge_ends(edges[lhs]);
+                    const EndPairKey rhs_ends =
+                        edge_ends(edges[rhs]);
+                    if (lhs_ends != rhs_ends) {
+                        return lhs_ends < rhs_ends;
+                    }
+                    return lhs < rhs;
+                });
+        }
+        const auto evidence_for = [&](OccurrenceId previous, OccurrenceId current) -> const EdgeSupport& {
+            if (dense) {
+                const size_t best = best_by_previous[previous - occurrence_ids.dense_first];
+                if (best == no_evidence) {
+                    throw std::runtime_error("Evidence-constrained path cover selected an unsupported join");
+                }
+                return edges[best];
+            }
+            const EndPairKey ends = canonical_end_pair(
+                EndKey{previous, uint8_t(assembly.forward_by_occurrence.at(previous)
+                        ? OccurrenceEndSide::RIGHT : OccurrenceEndSide::LEFT)},
+                EndKey{current, uint8_t(assembly.forward_by_occurrence.at(current)
+                        ? OccurrenceEndSide::LEFT : OccurrenceEndSide::RIGHT)});
+            auto it = std::lower_bound(admissible_edges.begin(), admissible_edges.end(), ends,
+                [&](EdgeIndex i, const EndPairKey& candidate) { return edge_ends(edges[i]) < candidate; });
+            if (it == admissible_edges.end() || edge_ends(edges[*it]) != ends) {
+                throw std::runtime_error("Evidence-constrained path cover selected an unsupported join");
+            }
+            const EdgeSupport* best = &edges[*it];
+            for (++it; it != admissible_edges.end() && edge_ends(edges[*it]) == ends; ++it) {
+                if (evidence_is_better(edges[*it], *best)) best = &edges[*it];
+            }
+            return *best;
+        };
         for (auto& path : paths.paths) {
             if (path.empty()) {
                 throw std::runtime_error(
@@ -10254,55 +10518,7 @@ AncestralSequenceAssembly buildAncestralSequenceAssemblyImpl(
                 }
                 const OccurrenceId previous =
                     sequence.path[index - 1];
-                const bool previous_forward =
-                    assembly.forward_by_occurrence.at(
-                        previous);
-                const bool current_forward =
-                    assembly.forward_by_occurrence.at(
-                        occurrence_id);
-                const EndPairKey ends =
-                    canonical_end_pair(
-                        EndKey{
-                            previous,
-                            static_cast<uint8_t>(
-                                previous_forward
-                                    ? OccurrenceEndSide::RIGHT
-                                    : OccurrenceEndSide::LEFT)},
-                        EndKey{
-                            occurrence_id,
-                            static_cast<uint8_t>(
-                                current_forward
-                                    ? OccurrenceEndSide::LEFT
-                                    : OccurrenceEndSide::RIGHT)});
-                auto edge_it = std::lower_bound(
-                    admissible_edges.begin(),
-                    admissible_edges.end(),
-                    ends,
-                    [&](EdgeIndex edge_index,
-                        const EndPairKey& candidate) {
-                        return edge_ends(
-                                   edges[edge_index]) <
-                               candidate;
-                    });
-                if (edge_it == admissible_edges.end() ||
-                    edge_ends(edges[*edge_it]) != ends) {
-                    throw std::runtime_error(
-                        "Evidence-constrained path cover selected an unsupported join");
-                }
-                const EdgeSupport* best_edge =
-                    &edges[*edge_it];
-                for (++edge_it;
-                     edge_it != admissible_edges.end() &&
-                     edge_ends(edges[*edge_it]) == ends;
-                     ++edge_it) {
-                    if (evidence_is_better(
-                            edges[*edge_it],
-                            *best_edge)) {
-                        best_edge =
-                            &edges[*edge_it];
-                    }
-                }
-                const EdgeSupport& edge = *best_edge;
+                const EdgeSupport& edge = evidence_for(previous, occurrence_id);
                 if (edge.minimum_gap == 0) {
                     sequence.joins.push_back(
                         ReferenceJoin{
@@ -10995,7 +11211,7 @@ void exportToHal(
                 node_id,
                 model_store.load(
                     node_id,
-                    NodeModelLoadMode::FULL));
+                    NodeModelLoadMode::EMISSION_PARENT));
             for (int child_id :
                  tree.nodes[node_id].children) {
                 if (tree.nodes[child_id].is_leaf) {
@@ -11005,26 +11221,18 @@ void exportToHal(
                     child_id,
                     model_store.load(
                         child_id,
-                        NodeModelLoadMode::FULL));
+                        NodeModelLoadMode::PROJECTION_INPUT));
                 projectInternalChildContainer(
                     node_id,
                     child_id,
                     models,
                     config.scaffold_gap_length,
                     &local_stats);
-                model_store.store(
-                    child_id,
-                    models.at(child_id));
-            }
-            // Projection is complete and full child models are safely on disk.
-            // Keep placements and assembled DNA for emission, not a second
-            // consensus copy for every run. Reloads for descendants remain full.
-            for (auto& [id, model] : models) {
-                (void)id;
-                for (auto& run : model.runs) {
-                    std::string{}.swap(run.dna);
-                }
-                model.has_materialized_run_dna = false;
+                auto& projected = models.at(child_id);
+                projected.has_materialized_sequence_dna = true;
+                std::string{}.swap(projected.run_dna);
+                projected.has_materialized_run_dna = false;
+                model_store.store(child_id, projected);
             }
 #if defined(__GLIBC__)
             ::malloc_trim(0);
