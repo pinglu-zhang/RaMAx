@@ -301,6 +301,10 @@ namespace RaMesh {
             const SpeciesName& ref_name,
             const std::map<SpeciesName, SeqPro::SharedManagerVariant>& managers,
             int_t zdrop);
+        void extendRefNodes(
+            const SpeciesName& ref_name,
+            const std::map<SpeciesName, SeqPro::SharedManagerVariant>& managers,
+            int_t zdrop, uint_t threads);
         
         // 图正确性验证函数
         bool verifyGraphCorrectness(bool verbose = false, bool show_detailed_segments = false) const;

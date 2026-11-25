@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <optional>
 
 namespace RaMesh::detail {
 
@@ -50,6 +51,30 @@ struct PreparedExtensionResult {
 
 const SeqPro::SequenceManager& originalSequenceManager(
     const SeqPro::SharedManagerVariant& manager);
+
+// The sequence contexts and side are fixed for each work item. These are
+// the remaining graph-derived inputs to the alignment.
+struct ExtensionWindow {
+    std::optional<PreparedExtensionStatus> skip;
+    int_t query_start{}, query_length{}, reference_start{}, reference_length{};
+    Strand strand{FORWARD};
+
+    bool operator==(const ExtensionWindow&) const = default;
+};
+
+ExtensionWindow extensionWindow(
+    const Segment* query, const Segment* reference, const Segment* candidate,
+    const ExtensionSequenceContext& query_context,
+    const ExtensionSequenceContext& reference_context, bool left);
+
+Cigar_t evaluateExtension(
+    const ExtensionWindow& window, const ExtensionSequenceContext& query_context,
+    const ExtensionSequenceContext& reference_context, bool left, int_t zdrop,
+    ExtensionSequenceScratch& scratch);
+
+PreparedExtensionResult commitExtension(
+    Segment* query, Segment* reference, const ExtensionWindow& window,
+    bool left, Cigar_t& cigar);
 
 PreparedExtensionResult alignIntervalPrepared(
     Segment* query_segment,

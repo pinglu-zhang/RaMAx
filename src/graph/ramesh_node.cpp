@@ -82,15 +82,10 @@ namespace RaMesh {
             *manager);
     }
 
-    PreparedExtensionResult alignIntervalPrepared(
-        Segment* query_segment,
-        Segment* reference_segment,
-        Segment* reference_candidate,
-        const ExtensionSequenceContext& query_context,
-        const ExtensionSequenceContext& reference_context,
-        bool is_left_extend,
-        int_t zdrop,
-        ExtensionSequenceScratch& scratch) {
+    ExtensionWindow extensionWindow(
+        const Segment* query_segment, const Segment* reference_segment,
+        const Segment* reference_candidate, const ExtensionSequenceContext& query_context,
+        const ExtensionSequenceContext& reference_context, bool is_left_extend) {
         if (!query_segment || !reference_segment ||
             query_segment->isHead() || query_segment->isTail() ||
             (query_segment->left_extend && query_segment->right_extend) ||
@@ -172,6 +167,15 @@ namespace RaMesh {
             reference_length > kMaximumExtensionGap) {
             return {PreparedExtensionStatus::GAP_TOO_LONG};
         }
+        return {std::nullopt, query_start, query_length, reference_start, reference_length, strand};
+    }
+
+    Cigar_t evaluateExtension(
+        const ExtensionWindow& window, const ExtensionSequenceContext& query_context,
+        const ExtensionSequenceContext& reference_context, bool is_left_extend,
+        int_t zdrop, ExtensionSequenceScratch& scratch) {
+        const auto& [skip, query_start, query_length, reference_start, reference_length, strand] = window;
+        if (skip) return {};
         if (!query_context.manager || !reference_context.manager) {
             throw std::invalid_argument(
                 "Prepared extension is missing a sequence manager");
@@ -207,9 +211,18 @@ namespace RaMesh {
             extendAlignKSW2(scratch.reference, scratch.query, zdrop);
         if (!alignmentCigarPreferredToUnaligned(
                 scratch.reference, scratch.query, result)) {
-            return {PreparedExtensionStatus::ALIGNMENT_REJECTED};
+            return {};
         }
 
+        return result;
+    }
+
+    PreparedExtensionResult commitExtension(
+        Segment* query_segment, Segment* reference_segment, const ExtensionWindow& window,
+        bool is_left_extend, Cigar_t& result) {
+        if (window.skip) return {*window.skip};
+        if (result.empty()) return {PreparedExtensionStatus::ALIGNMENT_REJECTED};
+        const Strand strand = window.strand;
         if (is_left_extend) {
             std::reverse(result.begin(), result.end());
             const AlignCount count = countAlignedBases(result);
@@ -230,6 +243,22 @@ namespace RaMesh {
             appendCigar(query_segment->cigar, result);
         }
         return {PreparedExtensionStatus::ALIGNMENT_ACCEPTED};
+    }
+
+    PreparedExtensionResult alignIntervalPrepared(
+        Segment* query_segment,
+        Segment* reference_segment,
+        Segment* reference_candidate,
+        const ExtensionSequenceContext& query_context,
+        const ExtensionSequenceContext& reference_context,
+        bool is_left_extend,
+        int_t zdrop,
+        ExtensionSequenceScratch& scratch) {
+        const auto window = extensionWindow(query_segment, reference_segment, reference_candidate,
+                                            query_context, reference_context, is_left_extend);
+        auto cigar = evaluateExtension(window, query_context, reference_context,
+                                       is_left_extend, zdrop, scratch);
+        return commitExtension(query_segment, reference_segment, window, is_left_extend, cigar);
     }
 
     }  // namespace detail

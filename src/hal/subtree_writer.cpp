@@ -7,6 +7,9 @@
 
 #include "hal.h"
 #include <H5Cpp.h>
+#include <spdlog/spdlog.h>
+
+#include <chrono>
 
 #include <algorithm>
 #include <exception>
@@ -53,6 +56,17 @@ void discardAlignmentNoThrow(hal::AlignmentPtr& alignment) noexcept {
     }
     alignment.reset();
 }
+
+using WriteClock = std::chrono::steady_clock;
+
+double secondsSince(WriteClock::time_point start) {
+    return std::chrono::duration<double>(WriteClock::now() - start).count();
+}
+
+struct SubtreeWriteTimings {
+    double leaf_read_mask{}, leaf_write{}, ancestor_dna{}, bottom_segments{},
+           top_segments{}, root_parse{}, close{};
+};
 
 struct PreparedSequence {
     const SequenceEmission* emission = nullptr;
@@ -209,7 +223,7 @@ const SeqPro::SequenceManager& writeLeafDna(
     hal::Sequence& sequence,
     const std::pair<std::string, std::string>& source,
     const std::map<SpeciesName, SeqPro::SharedManagerVariant>& managers,
-    const SoftMask::IndexMap& softmask_indexes) {
+    const SoftMask::IndexMap& softmask_indexes, SubtreeWriteTimings& timings) {
     const auto manager_it = managers.find(source.first);
     if (manager_it == managers.end()) {
         throw std::runtime_error(
@@ -236,12 +250,16 @@ const SeqPro::SequenceManager& writeLeafDna(
     for (uint64_t offset = 0; offset < source_length;) {
         const uint64_t length =
             std::min<uint64_t>(kDnaChunkSize, source_length - offset);
+        const auto read_start = WriteClock::now();
         manager.getSubSequenceInto(sequence_id, offset, length, buffer);
         softmask_it->second->restore(source.second, offset, buffer);
+        timings.leaf_read_mask += secondsSince(read_start);
+        const auto write_start = WriteClock::now();
         hal::ramaxWriteBulkDna(
             *sequence.getGenome(),
             absoluteStart(sequence.getStartPosition(), offset, sequence.getFullName()),
             buffer.data(), static_cast<hal_size_t>(buffer.size()));
+        timings.leaf_write += secondsSince(write_start);
         offset += length;
     }
     return manager;
@@ -346,7 +364,7 @@ void setNewGenomeDimensionsAndDna(
     const std::vector<PreparedSequence>& sequences,
     bool bottom_genome,
     const std::map<SpeciesName, SeqPro::SharedManagerVariant>& managers,
-    const SoftMask::IndexMap& softmask_indexes) {
+    const SoftMask::IndexMap& softmask_indexes, SubtreeWriteTimings& timings) {
     {
         const auto dimensions = makeDimensions(sequences, bottom_genome);
         genome.setDimensions(dimensions);
@@ -369,10 +387,12 @@ void setNewGenomeDimensionsAndDna(
                 emission.seq_name);
         }
         if (emission.dna) {
+            const auto write_start = WriteClock::now();
             writeBorrowedDna(*sequence, *emission.dna);
+            timings.ancestor_dna += secondsSince(write_start);
         } else if (emission.leaf_source) {
             const auto& manager = writeLeafDna(*sequence, *emission.leaf_source, managers,
-                                               softmask_indexes);
+                                               softmask_indexes, timings);
             if (active_manager != &manager) {
                 if (active_manager) {
                     active_manager->releaseMappedPages();
@@ -710,18 +730,21 @@ void NativeHalWriter::appendSubtree(
         children.push_back(child);
     }
 
+    SubtreeWriteTimings timings;
     const auto& root_sequences = prepared.front();
     if (!root_sequences.empty()) {
         if (new_alignment) {
             setNewGenomeDimensionsAndDna(
-                *root, root_sequences, true, managers_, softmask_indexes_);
+                *root, root_sequences, true, managers_, softmask_indexes_, timings);
         } else {
             updateExistingRootDimensions(*root, root_sequences);
         }
     }
 
+    const auto bottom_start = WriteClock::now();
     std::vector<BottomState> bottom_state =
         initializeBottoms(*root, root_sequences);
+    timings.bottom_segments = secondsSince(bottom_start);
     // For B root bottoms the complete writer-owned row-linking allocation is
     // one BottomState per dense name plus the unused zero slot:
     // (B + 1) * sizeof(BottomState). Length and the current child's first
@@ -735,19 +758,32 @@ void NativeHalWriter::appendSubtree(
         if (!child_sequences.empty()) {
             setNewGenomeDimensionsAndDna(
                 *children[child_offset], child_sequences, false,
-                managers_, softmask_indexes_);
+                managers_, softmask_indexes_, timings);
         }
+        const auto top_start = WriteClock::now();
         initializeChildTops(*root, *children[child_offset], child_sequences,
                             bottom_state);
+        timings.top_segments += secondsSince(top_start);
+        const auto close_start = WriteClock::now();
         closer.closeGenome(children[child_offset]);
+        timings.close += secondsSince(close_start);
         children[child_offset] = nullptr;
     }
+    const auto parse_start = WriteClock::now();
     updateRootParseInfo(*root);
+    timings.root_parse = secondsSince(parse_start);
 
     // closeGenome writes all buffered arrays.  Keeping this per-subtree makes
     // the native one-process lifecycle no less bounded than the former helper
     // process lifecycle, and propagates write failures to the caller.
+    const auto close_start = WriteClock::now();
     closer.close();
+    timings.close += secondsSince(close_start);
+    spdlog::info("[hal-write] node={} leaf_read_mask_s={:.3f} leaf_write_s={:.3f} "
+                 "ancestor_dna_s={:.3f} bottom_segments_s={:.3f} top_segments_s={:.3f} "
+                 "root_parse_s={:.3f} close_s={:.3f}",
+                 node.name, timings.leaf_read_mask, timings.leaf_write, timings.ancestor_dna,
+                 timings.bottom_segments, timings.top_segments, timings.root_parse, timings.close);
 } catch (const H5::Exception& error) {
     discardAlignmentNoThrow(alignment_);
     throw hdf5Failure("Unable to append native HAL subtree", error);

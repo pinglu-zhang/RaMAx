@@ -965,7 +965,7 @@ starAlignment(
         // --------------------------------------------------------
         spdlog::info("begin to extend nodes for {}", current_ref_name);
         logStageMemory("extend-ref-nodes", "start");
-        multi_graph->extendRefNodes(current_ref_name, seqpro_managers, 200);
+        multi_graph->extendRefNodes(current_ref_name, seqpro_managers, 200, thread_num);
         logStageMemory("extend-ref-nodes", "complete");
 
         multi_graph->optimizeGraphStructure();

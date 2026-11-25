@@ -12,6 +12,7 @@
 #include <curl/curl.h>
 #include <limits>
 #include <optional>
+#include <omp.h>
 #include <shared_mutex>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
@@ -111,7 +112,16 @@ struct ExtensionStageStats {
   double left_seconds{0.0};
   double resort_seconds{0.0};
 
+  uint64_t parallel_items{}, changed_windows{}, deferred_windows{}, serial_evaluations{};
+  double parallel_evaluate_seconds{}, ordered_commit_seconds{};
+
   void merge(const ExtensionStageStats& other) {
+    parallel_items += other.parallel_items;
+    changed_windows += other.changed_windows;
+    deferred_windows += other.deferred_windows;
+    serial_evaluations += other.serial_evaluations;
+    parallel_evaluate_seconds += other.parallel_evaluate_seconds;
+    ordered_commit_seconds += other.ordered_commit_seconds;
     query_segments += other.query_segments;
     eligible_segments += other.eligible_segments;
     touched_reference_chromosomes +=
@@ -192,6 +202,95 @@ void recordPreparedExtensionResult(
   }
 }
 
+// No graph writes take place while the workers are evaluating a batch.
+// Its results are applied in the original order, including the order of
+// errors. A changed neighboring endpoint invalidates the sampled CIGAR.
+double extendSideInOrder(
+    const std::vector<ExtensionWorkItem>& items,
+    const std::vector<QueryExtensionContext>& queries,
+    const std::vector<ReferenceExtensionContext>& references,
+    bool left, int_t zdrop, uint_t threads, ExtensionStageStats& stats) {
+  const auto start = std::chrono::steady_clock::now();
+  if (items.empty()) return 0;
+  const auto candidate = [left](const ExtensionWorkItem& w) {
+    return left ? w.left_reference_candidate : w.right_reference_candidate;
+  };
+  const int workers = static_cast<int>(std::min<size_t>(std::max<uint_t>(1, threads),
+                                                        1 + (items.size() - 1) / 64));
+  std::vector<detail::ExtensionSequenceScratch> buffers(workers);
+  for (auto& buffer : buffers) buffer.reserve();
+  if (workers == 1) {
+    for (const auto& w : items) {
+      auto result = detail::alignIntervalPrepared(w.query_segment, w.reference_segment, candidate(w),
+          queries[w.query_context_index].sequence, references[w.reference_context_index].sequence,
+          left, zdrop, buffers.front());
+      recordPreparedExtensionResult(result, left, stats);
+    }
+    return extensionElapsedSeconds(start);
+  }
+
+  const auto snapshot = [&](const ExtensionWorkItem& w) {
+    return detail::extensionWindow(w.query_segment, w.reference_segment, candidate(w),
+        queries[w.query_context_index].sequence, references[w.reference_context_index].sequence, left);
+  };
+  const auto evaluate = [&](const ExtensionWorkItem& w, const detail::ExtensionWindow& window,
+                            detail::ExtensionSequenceScratch& buffer) {
+    return detail::evaluateExtension(window, queries[w.query_context_index].sequence,
+                                     references[w.reference_context_index].sequence, left, zdrop, buffer);
+  };
+
+  struct Pending {
+    detail::ExtensionWindow window;
+    Cigar_t cigar;
+    bool ready{};
+  };
+  // Limit both buffered CIGARs and concurrent KSW2 traceback arenas. Large
+  // gaps are evaluated once, in order, with the ordinary serial memory cost.
+  constexpr uint64_t max_trace_cells = 1ULL << 20;
+  const size_t capacity = std::min<size_t>(items.size(), std::min<size_t>(4096, 128ULL * workers));
+  std::vector<Pending> pending(capacity);
+  stats.parallel_items += items.size();
+  for (size_t first = 0; first < items.size(); first += capacity) {
+    const int count = static_cast<int>(std::min(capacity, items.size() - first));
+    const auto evaluate_start = std::chrono::steady_clock::now();
+#pragma omp parallel for num_threads(workers) schedule(dynamic, 8)
+    for (int k = 0; k < count; ++k) {
+      const auto& w = items[first + k];
+      auto& slot = pending[k];
+      slot.ready = false;
+      try {
+        slot.window = snapshot(w);
+        const auto q = static_cast<uint64_t>(slot.window.query_length);
+        const auto r = static_cast<uint64_t>(slot.window.reference_length);
+        if ((q + r) * (std::min(q, r) + 32) <= max_trace_cells) {
+          slot.cigar = evaluate(w, slot.window, buffers[omp_get_thread_num()]);
+          slot.ready = true;
+        }
+      } catch (...) {
+        // An earlier commit can make this speculative request obsolete.
+        // Re-evaluate it in order so only an error on the actual window escapes.
+      }
+    }
+    stats.parallel_evaluate_seconds += extensionElapsedSeconds(evaluate_start);
+    const auto commit_start = std::chrono::steady_clock::now();
+    for (int k = 0; k < count; ++k) {
+      const auto& w = items[first + k];
+      auto& slot = pending[k];
+      const auto current = snapshot(w);
+      if (!slot.ready || current != slot.window) {
+        if (!slot.ready) ++stats.deferred_windows;
+        else ++stats.changed_windows;
+        if (!current.skip) ++stats.serial_evaluations;
+        slot.cigar = evaluate(w, current, buffers.front());
+      }
+      auto result = detail::commitExtension(w.query_segment, w.reference_segment, current, left, slot.cigar);
+      recordPreparedExtensionResult(result, left, stats);
+    }
+    stats.ordered_commit_seconds += extensionElapsedSeconds(commit_start);
+  }
+  return extensionElapsedSeconds(start);
+}
+
 void logExtensionStageStats(std::string_view scope,
                             std::string_view query_name,
                             const ExtensionStageStats& stats) {
@@ -207,7 +306,8 @@ void logExtensionStageStats(std::string_view scope,
       "collect_seconds={:.3f} index_seconds={:.3f} "
       "right_seconds={:.3f} left_seconds={:.3f} "
       "resort_seconds={:.3f} maximum_work_items={} "
-      "maximum_temporary_reference_nodes={}",
+      "maximum_temporary_reference_nodes={} parallel_items={} changed_windows={} "
+      "deferred_windows={} serial_evaluations={} evaluate_seconds={:.3f} commit_seconds={:.3f}",
       scope, query_name, stats.query_segments, stats.eligible_segments,
       stats.touched_reference_chromosomes,
       stats.reference_segments_scanned, stats.barriers,
@@ -218,7 +318,9 @@ void logExtensionStageStats(std::string_view scope,
       stats.gap_too_long, stats.empty_or_nonpositive_gap,
       stats.collect_seconds, stats.index_seconds, stats.right_seconds,
       stats.left_seconds, stats.resort_seconds, stats.maximum_work_items,
-      stats.maximum_temporary_reference_nodes);
+      stats.maximum_temporary_reference_nodes, stats.parallel_items, stats.changed_windows,
+      stats.deferred_windows, stats.serial_evaluations, stats.parallel_evaluate_seconds,
+      stats.ordered_commit_seconds);
 }
 
 }  // namespace
@@ -1418,6 +1520,13 @@ void RaMeshMultiGenomeGraph::extendRefNodes(
     const SpeciesName& ref_name,
     const std::map<SpeciesName, SeqPro::SharedManagerVariant>& managers,
     int_t zdrop) {
+  extendRefNodes(ref_name, managers, zdrop, 1);
+}
+
+void RaMeshMultiGenomeGraph::extendRefNodes(
+    const SpeciesName& ref_name,
+    const std::map<SpeciesName, SeqPro::SharedManagerVariant>& managers,
+    int_t zdrop, uint_t threads) {
   auto reference_graph_it = species_graphs.find(ref_name);
   if (reference_graph_it == species_graphs.end()) {
     throw std::invalid_argument(
@@ -1669,34 +1778,10 @@ void RaMeshMultiGenomeGraph::extendRefNodes(
       }
       stats.index_seconds = extensionElapsedSeconds(index_start);
 
-      detail::ExtensionSequenceScratch scratch;
-      scratch.reserve();
-
-      const auto right_start = std::chrono::steady_clock::now();
-      for (ExtensionWorkItem& work : work_items) {
-        const auto result = detail::alignIntervalPrepared(
-            work.query_segment,
-            work.reference_segment,
-            work.right_reference_candidate,
-            query_contexts[work.query_context_index].sequence,
-            reference_contexts[work.reference_context_index].sequence,
-            false, zdrop, scratch);
-        recordPreparedExtensionResult(result, false, stats);
-      }
-      stats.right_seconds = extensionElapsedSeconds(right_start);
-
-      const auto left_start = std::chrono::steady_clock::now();
-      for (ExtensionWorkItem& work : work_items) {
-        const auto result = detail::alignIntervalPrepared(
-            work.query_segment,
-            work.reference_segment,
-            work.left_reference_candidate,
-            query_contexts[work.query_context_index].sequence,
-            reference_contexts[work.reference_context_index].sequence,
-            true, zdrop, scratch);
-        recordPreparedExtensionResult(result, true, stats);
-      }
-      stats.left_seconds = extensionElapsedSeconds(left_start);
+      stats.right_seconds = extendSideInOrder(work_items, query_contexts, reference_contexts,
+                                              false, zdrop, threads, stats);
+      stats.left_seconds = extendSideInOrder(work_items, query_contexts, reference_contexts,
+                                             true, zdrop, threads, stats);
     } else {
       stats.collect_seconds = extensionElapsedSeconds(collect_start);
     }
