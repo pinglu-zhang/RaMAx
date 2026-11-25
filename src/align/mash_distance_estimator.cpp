@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <limits.h>
 #include <sstream>
@@ -86,6 +87,54 @@ void runCommand(const std::filesystem::path& executable,
         throw std::runtime_error(
             "Mash exited unsuccessfully" +
             (detail.empty() ? std::string() : ": " + detail));
+    }
+}
+
+
+// Mash 2.3 completes the reference sketch before it starts the query
+// sketches in "dist". When a core is available for every input file,
+// sketch both sides concurrently with the same Mash program and options.
+void runDistances(const std::filesystem::path& executable,
+                  const std::filesystem::path& directory,
+                  const std::string& reference, const std::filesystem::path& queries,
+                  size_t query_count, uint_t threads,
+                  const std::filesystem::path& output, const std::filesystem::path& log) {
+    const auto kmer = std::to_string(MashDistanceEstimator::kKmerSize);
+    const auto size = std::to_string(MashDistanceEstimator::kSketchSize);
+    const auto direct = [&] {
+        runCommand(executable, {"dist", "-p", std::to_string(threads), "-k", kmer,
+                                "-s", size, "-l", reference, queries.string()}, output, log);
+    };
+    if (query_count >= threads) return direct();
+
+    std::string pattern = (directory / "mash-sketch-XXXXXX").string();
+    if (!::mkdtemp(pattern.data())) {
+        return direct();
+    }
+    const std::filesystem::path scratch(pattern);
+    const auto sketch = [&](const char* side, size_t slots, const std::string& input, bool list) {
+        std::vector<std::string> args{"sketch", "-p", std::to_string(slots), "-k", kmer,
+                                      "-s", size, "-o", (scratch / side).string()};
+        if (list) args.emplace_back("-l");
+        args.push_back(input);
+        runCommand(executable, args, scratch / (std::string(side) + ".stdout"),
+                   scratch / (std::string(side) + ".stderr"));
+    };
+    try {
+        auto ref = std::async(std::launch::async, [&] { sketch("reference", 1, reference, false); });
+        sketch("queries", threads - 1, queries.string(), true);
+        ref.get();
+        runCommand(executable, {"dist", "-p", std::to_string(threads),
+                                (scratch / "reference.msh").string(), (scratch / "queries.msh").string()},
+                   output, log);
+    } catch (const std::exception& error) {
+        spdlog::warn("[mash-distance] parallel sketching failed ({}); using mash dist on FASTA", error.what());
+        return direct();
+    }
+    // Keep the per-side logs; only our two reproducible binary sketches are temporary.
+    std::error_code ignored;
+    for (const char* file : {"reference.msh", "queries.msh"}) {
+        std::filesystem::remove(scratch / file, ignored);
     }
 }
 
@@ -284,12 +333,8 @@ std::vector<MashDistanceRecord> MashDistanceEstimator::estimateFirstReference(
 
     const auto raw_stdout = output_directory_ / "mash.dist.stdout";
     const auto raw_stderr = output_directory_ / "mash.stderr.log";
-    runCommand(executable_, {
-        "dist", "-p", std::to_string(threads_),
-        "-k", std::to_string(kKmerSize),
-        "-s", std::to_string(kSketchSize),
-        "-l", reference_path, query_list.string()
-    }, raw_stdout, raw_stderr);
+    runDistances(executable_, output_directory_, reference_path, query_list,
+                 species_by_path.size(), threads_, raw_stdout, raw_stderr);
 
     std::unordered_map<std::string, MashDistanceDetail::ParsedLine> parsed_by_path;
     std::ifstream input(raw_stdout);
