@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.2 - 2026-11-30
+
+- Accelerate suffix-array indexing and exact anchor search with dense SeqPro ID
+  direct lookup, absent 16-mer filtering, parallel complete LCP construction,
+  and a packed seed directory.
+- Sketch Mash reference and query genomes concurrently while preserving exact
+  distance results.
+- Parallelize KSW2 left/right extension while committing graph coordinate and
+  CIGAR updates in the original deterministic order.
+- Speed up shared MAF preparation, MAF projection, HAL ancestral model export,
+  and HAL subtree export, and add HAL subtree stage timing.
+
 ## 1.1.1 - 2026-11-11
 
 - Balance wfmash chunks within thread and pair limits.

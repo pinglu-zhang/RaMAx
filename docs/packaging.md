@@ -1,13 +1,13 @@
-# Packaging and releasing RaMAx 1.1.1
+# Packaging and releasing RaMAx 1.1.2
 
 The release is built from committed `dev` code, merged into `master`, and
-identified by the annotated `v1.1.1` tag. Experimental server `dev-pan` worktree
+identified by the annotated `v1.1.2` tag. Experimental server `dev-pan` worktree
 changes are excluded. Use a clean, independent checkout for release work.
 
 ## Supported distributions
 
-- Conda: `malab/ramax`, version `1.1.1`, build number `0`, `linux-64`.
-- Docker Hub: `pingluzhang/ramax:1.1.1`, `linux/amd64`.
+- Conda: `malab/ramax`, version `1.1.2`, build number `0`, `linux-64`.
+- Docker Hub: `pingluzhang/ramax:1.1.2`, `linux/amd64`.
 - GitHub Release: source archives, the Conda package, `SHA256SUMS` and
   `BUILD_INFO.json`. There is no standalone binary archive.
 
@@ -45,9 +45,9 @@ RAMAX_CONDA_SOURCE=path conda build recipe \
   -c malab -c bioconda -c conda-forge --no-anaconda-upload \
   --output-folder /path/outside/the/source/conda-bld
 
-docker build --build-arg RAMAX_VERSION=1.1.1 \
+docker build --build-arg RAMAX_VERSION=1.1.2 \
   --build-arg VCS_REF="$(git rev-parse HEAD)" \
-  --build-arg BUILD_JOBS=2 -t ramax:1.1.1 .
+  --build-arg BUILD_JOBS=2 -t ramax:1.1.2 .
 ```
 
 Build and test before creating the release tag. Use the PR merge candidates to
@@ -66,8 +66,8 @@ repository, must be satisfied through their normal GitHub controls.
 After the final master commit is validated:
 
 ```bash
-git tag -a v1.1.1 -m "RaMAx 1.1.1" <validated-master-commit>
-git push origin v1.1.1
+git tag -a v1.1.2 -m "RaMAx 1.1.2" <validated-master-commit>
+git push origin v1.1.2
 ```
 
 The tag workflow rebuilds and validates the frozen tagged source, retains both
@@ -81,7 +81,7 @@ matches; different same-named artifacts are never overwritten.
 ## Resume after credentials or network failures
 
 Keep the failed run and its artifacts. Select the `Resume a validated release`
-workflow, give `v1.1.1` and the original tag-validation run ID. It verifies the
+workflow, give `v1.1.2` and the original tag-validation run ID. It verifies the
 source identity, validation records and retained checksums, and publishes those
 artifacts without rebuilding. The original three build/validation jobs must
 have succeeded. A draft or partial publication is not a completed release.
@@ -93,10 +93,10 @@ rather than silently replacing published versioned content.
 Check all public entry points:
 
 ```bash
-conda create -n ramax111 -c malab -c conda-forge -c bioconda ramax=1.1.1
-conda run -n ramax111 ramax --version
-docker pull pingluzhang/ramax:1.1.1
-docker run --rm pingluzhang/ramax:1.1.1 --version
+conda create -n ramax112 -c malab -c conda-forge -c bioconda ramax=1.1.2
+conda run -n ramax112 ramax --version
+docker pull pingluzhang/ramax:1.1.2
+docker run --rm pingluzhang/ramax:1.1.2 --version
 ```
 
 Record the final master/dev commits, annotated tag, Release URL, Conda package

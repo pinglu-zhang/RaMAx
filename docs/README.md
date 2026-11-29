@@ -1,6 +1,6 @@
 # RaMAx documentation
 
-This directory contains the detailed documentation for RaMAx 1.1.1.
+This directory contains the detailed documentation for RaMAx 1.1.2.
 
 ## Getting started
 
