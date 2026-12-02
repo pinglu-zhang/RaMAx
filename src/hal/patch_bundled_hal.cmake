@@ -1038,6 +1038,16 @@ bool ramaxWriteDeflateChunks(H5::DataSet& dataset, const H5::DataType& type,
 }  // namespace]=])
 _ramax_replace_hal_block(array_contents before_array_includes after_array_includes
     "array initialization support")
+# Avoid wall-clock timestamps in anonymous array metadata. The HAL arrays and
+# their sequence contents are sufficient to identify a deterministic export.
+set(before_array_create [=[    _dataSet = _file->createDataSet(_path, _dataType, _dataSpace, cparms);]=])
+set(after_array_create [=[    if (H5Pset_obj_track_times(cparms.getId(), 0) < 0) {
+        throw H5::DataSetIException("Hdf5ExternalArray::create", "Cannot disable object timestamps");
+    }
+    _dataSet = _file->createDataSet(_path, _dataType, _dataSpace, cparms);]=])
+_ramax_replace_hal_block(array_contents before_array_create after_array_create
+    "deterministic dataset creation")
+
 set(before_array_allocation [=[    delete[] _buf;
     _buf = new char[_bufSize * _dataSize];]=])
 set(after_array_allocation [=[    delete[] _buf;

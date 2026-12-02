@@ -75,6 +75,7 @@ std::vector<std::vector<uint64_t>> buildMaximumCardinalityWeightPathCover(
     const std::unordered_map<uint64_t, RunOrderKey>& run_order_keys,
     ExportStats* stats = nullptr);
 
+// Builds evidence-supported paths. HAL export subsequently places them on elected leaf sequences.
 AncestralSequenceAssembly buildAncestralSequenceAssembly(
     const std::vector<uint64_t>& occurrence_ids,
     const std::vector<EdgeSupport>& edges,

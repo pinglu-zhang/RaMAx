@@ -38,6 +38,9 @@ struct ExportConfig {
     double adjacency_theta = 0.000001;
     double phylogenetic_phi = 1.0;
     uint32_t scaffold_gap_length = 10;
+    uint64_t min_length_for_chromosome = 1000000;
+    double proportion_unaligned_bases_for_new_chromosome = 0.95;
+    bool enable_skeleton_scaffolding = true;
 };
 
 struct ExportStats {

@@ -59,6 +59,31 @@ species-qualified keys to keep those sequences distinct. Reconstructed ancestor
 sequences follow the Cactus-compatible, zero-based naming convention
 `<genome>refChr<N>`, for example `rootrefChr0` and `anc1refChr0`.
 
+For each ancestral genome, the exporter selects descendant leaf sequences as
+coordinate backbones. Each connected group of sequences sharing aligned runs
+contributes its longest sequence. Additional backbones must be at least
+1,000,000 bases long, with at least 95% of their aligned run bases absent from
+previously selected backbones. Unique, single-copy anchors identify indirect joins across backbones,
+coordinate jumps above 1 Mb, and orientation changes that jump over 100 kb.
+The weakest indirect join at each such transition is cut. If no backbone then
+accounts for 80% of the aligned anchor bases in a piece, consecutive stretches
+with at least 500 anchored bases on different backbones can be split at their
+weakest intervening join, preferring an indirect join. A placed path takes the
+majority orientation on its backbone (forward on a tie) and the weighted median
+anchor midpoint on that strand. Paths without unique anchors can inherit a
+placement in up to four synchronous rounds of supported endpoint adjacency. Neighbor
+votes require 80% backbone support, consistent orientation on that backbone, and
+a coordinate span of at most 1 Mb. A final placement pass examines single-copy
+hits on each descendant leaf sequence. It interpolates between agreeing placed
+flanks within 1 Mb on the backbone and within 1 Mb on either side of the leaf
+hit. At a sequence end, one flank within 100 kb can supply a vote. These votes
+follow the same backbone, orientation and span requirements as adjacency votes.
+Conflicting direct placements remain separate.
+Paths on a backbone are ordered by median coordinate and bridged with ten Ns
+at free ends. Child paths are split into monotone parent-coordinate fragments,
+ordered within each parent sequence, and bridged at free child ends.
+For a path-cover-only ablation, set `RAMAX_HAL_SKELETON_SCAFFOLDING=0`.
+
 This HAL naming policy does not change MAF source names. Existing HAL files are
 also unchanged; the policy applies when a new HAL is exported.
 
@@ -75,8 +100,7 @@ halStats /data/project/results/alignment.hal
 ```
 
 Validation checks structural consistency, not equality between alignments.
-Binary HAL checksums may differ because of HDF5 layout or multithreaded
-ancestor ordering. Compare tree structure, sequence names, coordinates, and
+Different HAL/HDF5 library versions can produce different binary layouts. Compare tree structure, sequence names, coordinates, and
 DNA when checking whether two outputs agree.
 
 
