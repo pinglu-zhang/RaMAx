@@ -5,6 +5,8 @@
 #include "process_memory.h"
 
 
+#include <boost/pending/disjoint_sets.hpp>
+#include <cstdlib>
 #include <boost/graph/adjacency_list.hpp>
 #include <boost/graph/maximum_weighted_matching.hpp>
 #include <boost/multiprecision/cpp_int.hpp>
@@ -6518,6 +6520,634 @@ bool buildSingleCopyMappings(
     return true;
 }
 
+// Ranges borrow the coordinate-sorted leaf paths for the duration of model construction.
+struct SkeletonThread {
+    const PreparedManagerSequence* sequence;
+    std::span<const LeafOccurrence> hits;
+};
+
+using LeafThreads = std::vector<std::vector<SkeletonThread>>;
+
+LeafThreads indexLeafThreads(const TreeMeta& tree,
+        const std::vector<PreparedManagerSequence>& sequences,
+        const std::unordered_map<std::string, std::vector<LeafOccurrence>>& paths) {
+    LeafThreads indexed(tree.nodes.size());
+    for (const auto& seq : sequences) {
+        indexed.at(tree.name_to_id.at(seq.species)).push_back({&seq, {}});
+    }
+    for (const auto& [leaf, path] : paths) {
+        auto& threads = indexed.at(tree.name_to_id.at(leaf));
+        std::unordered_map<std::string_view, size_t> by_name;
+        for (size_t i = 0; i < threads.size(); ++i) {
+            by_name.emplace(threads[i].sequence->sequence, i);
+        }
+        for (size_t begin = 0; begin < path.size();) {
+            size_t end = begin + 1;
+            while (end < path.size() && path[end].sequence_rank == path[begin].sequence_rank) ++end;
+            const auto& span = *path[begin].span;
+            threads.at(by_name.at(spanIdentity(span, span.chr_name))).hits =
+                std::span(path).subspan(begin, end - begin);
+            begin = end;
+        }
+    }
+    return indexed;
+}
+
+struct SkeletonAnchor {
+    const LeafOccurrence* locus = nullptr;
+    uint32_t thread = kMissingDenseIndex;
+};
+
+struct SkeletonIndex {
+    std::vector<SkeletonThread> threads; // Borrowed leaf ranges, in election order.
+    std::vector<SkeletonAnchor> anchors; // Dense NodeRun index, independent of genomic coordinate width.
+    size_t elected = 0;
+};
+
+SkeletonIndex electSkeletons(int node, const TreeMeta& tree, const LeafThreads& indexed,
+        const NodeModel& model, const ExportConfig& config) {
+    SkeletonIndex result;
+    auto& threads = result.threads;
+    std::vector<int> pending{node};
+    while (!pending.empty()) {
+        int id = pending.back();
+        pending.pop_back();
+        const auto& children = tree.nodes[id].children;
+        pending.insert(pending.end(), children.begin(), children.end());
+        for (const auto& thread : indexed[id]) {
+            // A sequence without aligned runs is its own component and has no possible placements.
+            if (thread.hits.empty()) ++result.elected;
+            else threads.push_back(thread);
+        }
+    }
+    if (threads.size() >= kMissingDenseIndex) throw std::overflow_error("Too many skeleton threads");
+    std::sort(threads.begin(), threads.end(), [](const auto& lhs, const auto& rhs) {
+        const auto& a = *lhs.sequence;
+        const auto& b = *rhs.sequence;
+        if (a.length != b.length) return a.length > b.length;
+        return std::tie(a.species, a.sequence) < std::tie(b.species, b.sequence);
+    });
+    boost::disjoint_sets_with_storage<> components(threads.size());
+    std::vector<uint32_t> owner(model.runs.size(), kMissingDenseIndex);
+    for (uint32_t i = 0; i < threads.size(); ++i) {
+        for (const auto& hit : threads[i].hits) {
+            auto& first = owner.at(model.run_index_by_id.at(hit.run_id));
+            if (first == kMissingDenseIndex) first = i;
+            else if (first != i) components.union_set(i, first);
+        }
+    }
+
+    // Reuse the owner buffer to count each aligned run only once per candidate.
+    std::fill(owner.begin(), owner.end(), kMissingDenseIndex);
+    std::vector<bool> has_thread(threads.size());
+    result.anchors.resize(model.runs.size());
+    for (uint32_t i = 0; i < threads.size(); ++i) {
+        const auto& thread = threads[i];
+        const auto component = components.find_set(i);
+        if (has_thread[component] && thread.sequence->length < config.min_length_for_chromosome) continue;
+        uint64_t aligned = 0, novel = 0;
+        for (const auto& hit : thread.hits) {
+            const auto run = model.run_index_by_id[hit.run_id];
+            if (owner[run] == i) continue;
+            owner[run] = i;
+            aligned += hit.span->length;
+            if (result.anchors[run].thread == kMissingDenseIndex) novel += hit.span->length;
+        }
+        if (has_thread[component] &&
+            static_cast<long double>(novel) / aligned < config.proportion_unaligned_bases_for_new_chromosome) continue;
+        has_thread[component] = true;
+        ++result.elected;
+        for (const auto& hit : thread.hits) {
+            auto& anchor = result.anchors[model.run_index_by_id[hit.run_id]];
+            if (anchor.thread == kMissingDenseIndex) {
+                anchor = {&hit, i};
+            } else {
+                // Covered, but repeated on this thread or present on another elected thread.
+                anchor.locus = nullptr;
+            }
+        }
+    }
+    return result;
+}
+
+using TerminalSides = std::unordered_map<OccurrenceId, uint8_t>;
+
+TerminalSides confirmedTerminalSides(const NodeModel& model) {
+    TerminalSides sides;
+    for (const auto& term : model.terminal_ends) {
+        if (term.supporting_lineages.size() >= 2)
+            sides[term.end.occurrence_id] |= 1u << static_cast<unsigned>(term.end.side);
+    }
+    return sides;
+}
+
+bool isTerminalSide(const TerminalSides& sides, OccurrenceId id, bool canonical_left) {
+    const auto it = sides.find(id);
+    const auto side = canonical_left ? OccurrenceEndSide::LEFT : OccurrenceEndSide::RIGHT;
+    return it != sides.end() && (it->second & (1u << static_cast<unsigned>(side)));
+}
+
+struct SkeletonVote {
+    uint32_t thread;
+    bool reverse;
+    uint64_t position;
+    long double weight;
+};
+
+enum class PlacementReason {
+    Placed, NoEvidence, ThreadConflict, StrandConflict, WideNeighborhood
+};
+
+struct SkeletonPlacement {
+    uint32_t thread = kMissingDenseIndex;
+    bool reverse = false;
+    uint64_t position = 0;
+    PlacementReason reason = PlacementReason::NoEvidence;
+};
+
+// Select the lower weighted median. Eight fixed-width radix passes bound work
+// even for a high-degree endpoint. Small lists are cheaper to sort directly.
+uint64_t weightedAnchorPosition(std::span<SkeletonVote> votes, long double weight) {
+    long double target = weight / 2;
+    for (int shift = 56; shift >= 0 && votes.size() > 16; shift -= 8) {
+        std::array<long double, 256> buckets{};
+        auto digit = [shift](const SkeletonVote& v) { return (v.position >> shift) & 255; };
+        for (const auto& v : votes) buckets[digit(v)] += v.weight;
+        size_t selected = 0;
+        for (size_t bucket = 0; bucket < buckets.size(); ++bucket) {
+            if (buckets[bucket] == 0) continue;
+            selected = bucket;
+            if (target <= buckets[bucket]) break;
+            target -= buckets[bucket];
+        }
+        auto end = std::partition(votes.begin(), votes.end(),
+                                  [&](const auto& v) { return digit(v) == selected; });
+        votes = votes.first(end - votes.begin());
+        if (shift == 0) return votes.front().position;
+    }
+    std::sort(votes.begin(), votes.end(), [](const auto& a, const auto& b) { return a.position < b.position; });
+    for (const auto& v : votes) {
+        if (target <= v.weight) return v.position;
+        target -= v.weight;
+    }
+    return votes.back().position;
+}
+
+SkeletonPlacement locatePath(std::vector<SkeletonVote>& votes, bool from_neighbors) {
+    SkeletonPlacement p;
+    if (votes.empty()) return p;
+    // Any 80% majority survives weighted pairwise cancellation. Verify both
+    // denominators afterwards, including all minority evidence.
+    uint32_t candidate = votes.front().thread;
+    long double balance = 0, total = 0;
+    for (const auto& v : votes) {
+        total += v.weight;
+        if (v.thread == candidate) balance += v.weight;
+        else if (balance >= v.weight) balance -= v.weight;
+        else {
+            candidate = v.thread;
+            balance = v.weight - balance;
+        }
+    }
+    std::array<long double, 2> strand{};
+    for (const auto& v : votes) {
+        if (v.thread == candidate) strand[v.reverse] += v.weight;
+    }
+    const long double on_thread = strand[0] + strand[1];
+    if (on_thread * 5 < total * 4) {
+        p.reason = PlacementReason::ThreadConflict;
+        return p;
+    }
+    const bool reverse = strand[1] > strand[0];
+    if (from_neighbors && strand[!reverse] > 0) {
+        p.reason = PlacementReason::StrandConflict;
+        return p;
+    }
+    auto end = std::partition(votes.begin(), votes.end(), [&](const auto& v) {
+        return v.thread == candidate && v.reverse == reverse;
+    });
+    std::span<SkeletonVote> winners(votes.begin(), end);
+    if (from_neighbors) {
+        auto bounds = std::minmax_element(winners.begin(), winners.end(),
+                              [](const auto& a, const auto& b) { return a.position < b.position; });
+        if (bounds.second->position - bounds.first->position > 1000000) {
+            p.reason = PlacementReason::WideNeighborhood;
+            return p;
+        }
+    }
+    return {candidate, reverse, weightedAnchorPosition(winners, strand[reverse]), PlacementReason::Placed};
+}
+
+std::optional<SkeletonVote> uniqueSkeletonVote(const NodeModel& model, const SkeletonIndex& index,
+        const AncestralSequenceAssembly& assembly, OccurrenceId id) {
+    const auto run = modelOccurrence(model, id).run_index;
+    const auto& anchor = index.anchors[run];
+    if (!anchor.locus || model.runs[run].occurrence_count != 1) return std::nullopt;
+    const auto& hit = *anchor.locus;
+    return SkeletonVote{anchor.thread, hit.forward_to_canonical != assembly.forward_by_occurrence.at(id),
+        hit.span->start + hit.span->length / 2, static_cast<long double>(hit.span->length)};
+}
+
+struct SkeletonCuts {
+    size_t indirect = 0;
+    size_t direct = 0;
+    size_t jump_cuts = 0;
+    uint64_t gap_bases = 0;
+};
+
+// Join i lies between occurrences i and i+1. Prefer a gapped indirect seam;
+// within the same kind use the lowest support score, then the leftmost seam.
+std::optional<size_t> weakestSkeletonSeam(const AncestralSequencePath& path,
+        size_t left, size_t right, bool allow_direct) {
+    std::optional<size_t> best;
+    for (size_t i = left; i < right; ++i) {
+        const auto& join = path.joins[i];
+        const bool indirect = join.kind == ReferenceJoinKind::INDIRECT && join.gap_length > 0;
+        if (!indirect && !(allow_direct && join.kind == ReferenceJoinKind::DIRECT)) continue;
+        if (!best || (indirect && path.joins[*best].kind == ReferenceJoinKind::DIRECT) ||
+            (join.kind == path.joins[*best].kind && join.score < path.joins[*best].score)) best = i;
+    }
+    return best;
+}
+
+std::vector<AncestralSequencePath> splitSkeletonPaths(std::vector<AncestralSequencePath> paths,
+        const NodeModel& model, const SkeletonIndex& index, const AncestralSequenceAssembly& assembly,
+        SkeletonCuts& cuts) {
+    if (index.anchors.empty()) return paths;
+    struct Stretch {
+        uint32_t thread;
+        size_t first, last;
+        uint64_t bp;
+    };
+    std::vector<AncestralSequencePath> result;
+    result.reserve(paths.size());
+    std::vector<Stretch> stretches;
+    std::vector<size_t> seams;
+    std::vector<uint64_t> thread_bp;
+    for (auto& path : paths) {
+        seams.clear();
+        uint64_t total = 0, best = 0;
+        // Resolve remaining direct conflicts within each piece bounded by jump
+        // cuts. Short stretches supply votes but cannot initiate a direct cut.
+        auto finishPiece = [&] {
+            if (best < total - total / 5) {
+                const Stretch* previous = nullptr;
+                for (const auto& stretch : stretches) {
+                    if (stretch.bp < 500) continue;
+                    if (previous && previous->thread != stretch.thread) {
+                        const auto seam = weakestSkeletonSeam(path, previous->last, stretch.first, true);
+                        if (seam) seams.push_back(*seam);
+                    }
+                    previous = &stretch;
+                }
+            }
+            for (const auto& stretch : stretches) thread_bp[stretch.thread] = 0;
+            stretches.clear();
+            total = best = 0;
+        };
+        std::optional<SkeletonVote> previous;
+        size_t previous_offset = 0;
+        for (size_t i = 0; i < path.path.size(); ++i) {
+            const auto anchor = uniqueSkeletonVote(model, index, assembly, path.path[i]);
+            if (!anchor) continue;
+            if (previous) {
+                const auto distance = std::max(anchor->position, previous->position) -
+                                      std::min(anchor->position, previous->position);
+                if (anchor->thread != previous->thread || distance > 1000000 ||
+                    (anchor->reverse != previous->reverse && distance > 100000)) {
+                    const auto seam = weakestSkeletonSeam(path, previous_offset, i, false);
+                    if (seam) {
+                        finishPiece();
+                        seams.push_back(*seam);
+                        ++cuts.jump_cuts;
+                    }
+                }
+            }
+            const auto thread = anchor->thread;
+            const auto bp = static_cast<uint64_t>(anchor->weight);
+            if (stretches.empty() || stretches.back().thread != thread) stretches.push_back({thread, i, i, 0});
+            stretches.back().last = i;
+            stretches.back().bp += bp;
+            if (thread >= thread_bp.size()) thread_bp.resize(size_t(thread) + 1);
+            thread_bp[thread] += bp;
+            best = std::max(best, thread_bp[thread]);
+            total += bp;
+            previous = anchor;
+            previous_offset = i;
+        }
+        finishPiece();
+        if (seams.empty()) {
+            result.push_back(std::move(path));
+            continue;
+        }
+        size_t begin = 0;
+        auto emit = [&](size_t end) {
+            auto& fragment = result.emplace_back();
+            fragment.path.assign(path.path.begin() + begin, path.path.begin() + end);
+            fragment.joins.assign(path.joins.begin() + begin, path.joins.begin() + (end - 1));
+            begin = end;
+        };
+        for (size_t seam : seams) {
+            const auto& join = path.joins[seam];
+            if (join.kind == ReferenceJoinKind::INDIRECT) ++cuts.indirect;
+            else ++cuts.direct;
+            cuts.gap_bases += join.gap_length;
+            emit(seam + 1);
+        }
+        emit(path.path.size());
+        // Release the input buffers as soon as their occurrences have moved.
+        path = {};
+    }
+    return result;
+}
+
+
+struct LeafFlank {
+    uint32_t thread;
+    uint64_t position;
+    uint64_t leaf_position;
+    bool reverse;
+};
+
+size_t placeFromLeafFlanks(const std::vector<SkeletonThread>& threads, const NodeModel& model,
+        const AncestralSequenceAssembly& assembly, const std::vector<uint32_t>& owner,
+        const std::vector<bool>& direct_conflict, std::vector<SkeletonPlacement>& placements) {
+    auto singleCopy = [&](const LeafOccurrence& hit) -> const NodeRun* {
+        if (hit.run_id >= model.run_index_by_id.size()) return nullptr;
+        const auto run = model.run_index_by_id[hit.run_id];
+        if (run == kMissingDenseIndex || model.runs[run].occurrence_count != 1) return nullptr;
+        return &model.runs[run];
+    };
+    std::vector<std::vector<SkeletonVote>> votes(placements.size());
+    for (const auto& thread : threads) {
+        // Consecutive placed hits delimit a gap. Revisit its interior once
+        // when the right flank is known, without allocating a per-hit index.
+        std::optional<LeafFlank> left;
+        size_t begin = 0;
+        auto voteGap = [&](size_t end, const std::optional<LeafFlank>& right) {
+            if (begin == end || (!left && !right)) return;
+            const auto& flank = left ? *left : *right;
+            uint64_t skel_distance = 0;
+            if (left && right) {
+                skel_distance = std::max(left->position, right->position) - std::min(left->position, right->position);
+                if (left->thread != right->thread || left->reverse != right->reverse || skel_distance > 1000000) return;
+            }
+            for (size_t i = begin; i < end; ++i) {
+                const auto& hit = thread.hits[i];
+                const auto* run = singleCopy(hit);
+                if (!run) continue;
+                const auto occ = run->first_occurrence;
+                const auto dst = owner.at(occ - model.first_occurrence);
+                if (direct_conflict[dst]) continue;
+                const auto leaf_pos = hit.span->start + hit.span->length / 2;
+                uint64_t position = flank.position;
+                if (left && right) {
+                    if (leaf_pos < left->leaf_position || leaf_pos > right->leaf_position) continue;
+                    const auto dl = leaf_pos - left->leaf_position;
+                    const auto dr = right->leaf_position - leaf_pos;
+                    if (dl > 1000000 || dr > 1000000 || (dl + dr == 0 && skel_distance != 0)) continue;
+                    const auto offset = dl + dr == 0 ? 0 : skel_distance * dl / (dl + dr);
+                    position = left->position <= right->position ? left->position + offset : left->position - offset;
+                } else {
+                    const auto distance = std::max(leaf_pos, flank.leaf_position) - std::min(leaf_pos, flank.leaf_position);
+                    if (distance > 100000) continue;
+                }
+                const bool relative = hit.forward_to_canonical != assembly.forward_by_occurrence.at(occ);
+                votes[dst].push_back({flank.thread, relative != flank.reverse, position,
+                                      static_cast<long double>(hit.span->length)});
+            }
+        };
+        for (size_t i = 0; i < thread.hits.size(); ++i) {
+            const auto& hit = thread.hits[i];
+            const auto* run = singleCopy(hit);
+            if (!run) continue;
+            const auto occ = run->first_occurrence;
+            const auto& placed = placements[owner.at(occ - model.first_occurrence)];
+            if (placed.reason != PlacementReason::Placed) continue;
+            const bool relative = hit.forward_to_canonical != assembly.forward_by_occurrence.at(occ);
+            const LeafFlank right{placed.thread, placed.position, hit.span->start + hit.span->length / 2,
+                                  relative != placed.reverse};
+            voteGap(i, right);
+            left = right;
+            begin = i + 1;
+        }
+        voteGap(thread.hits.size(), std::nullopt);
+    }
+    size_t placed = 0;
+    for (size_t i = 0; i < votes.size(); ++i) {
+        if (votes[i].empty()) continue;
+        const auto candidate = locatePath(votes[i], true);
+        if (candidate.reason == PlacementReason::Placed) {
+            placements[i] = candidate;
+            ++placed;
+        } else if (placements[i].reason == PlacementReason::NoEvidence) {
+            placements[i] = candidate;
+        }
+    }
+    return placed;
+}
+
+void scaffoldOnSkeletons(AncestralSequenceAssembly& assembly, const NodeModel& model,
+        const SkeletonIndex& index, const std::vector<EdgeSupport>& edges,
+        uint32_t gap, ExportStats* stats) {
+    SkeletonCuts cuts;
+    auto paths = splitSkeletonPaths(std::move(assembly.sequences), model, index, assembly, cuts);
+    const auto cut_count = cuts.direct + cuts.indirect;
+    if (stats) {
+        if (stats->direct_join_count < cuts.direct || stats->indirect_join_count < cuts.indirect ||
+            stats->supported_join_count < cut_count || stats->scaffold_gap_bases < cuts.gap_bases)
+            throw std::logic_error("Invalid skeleton cut accounting");
+        stats->direct_join_count -= cuts.direct;
+        stats->indirect_join_count -= cuts.indirect;
+        stats->supported_join_count -= cut_count;
+        stats->scaffold_gap_bases -= cuts.gap_bases;
+        stats->reference_interval_count += cut_count;
+    }
+    assembly.sequences.clear();
+    if (paths.size() >= kMissingDenseIndex) throw std::overflow_error("Too many skeleton paths");
+    const auto terminals = confirmedTerminalSides(model);
+    auto terminalAt = [&](const AncestralSequencePath& path, bool left) {
+        const auto id = left ? path.path.front() : path.path.back();
+        return isTerminalSide(terminals, id, left == assembly.forward_by_occurrence.at(id));
+    };
+    std::vector<SkeletonPlacement> placements(paths.size());
+    std::vector<uint64_t> lengths(paths.size());
+    std::vector<bool> direct_conflict(paths.size());
+    size_t direct = 0;
+    std::array<size_t, 4> hops{};
+    size_t leaf_flank = 0;
+    if (!index.anchors.empty()) {
+        std::vector<uint32_t> owner(model.occurrences.size());
+        std::vector<SkeletonVote> votes;
+        for (uint32_t i = 0; i < paths.size(); ++i) {
+            votes.clear();
+            for (const auto& join : paths[i].joins) lengths[i] += join.gap_length;
+            for (auto id : paths[i].path) {
+                owner.at(id - model.first_occurrence) = i;
+                const auto run = modelOccurrence(model, id).run_index;
+                lengths[i] += model.runs[run].dna_length;
+                if (const auto vote = uniqueSkeletonVote(model, index, assembly, id)) votes.push_back(*vote);
+            }
+            placements[i] = locatePath(votes, false);
+            if (placements[i].reason == PlacementReason::Placed) ++direct;
+            else direct_conflict[i] = !votes.empty();
+        }
+        // Synchronous propagation. Endpoints of an insertion may touch the
+        // interior of an anchored path. Direct chimeric evidence is binding.
+        for (auto& newly_placed : hops) {
+            std::vector<std::vector<SkeletonVote>> neighbors(paths.size());
+            for (const auto& e : edges) {
+                if (!(e.weighted_support > 0)) continue;
+                const uint32_t a = owner.at(e.from - model.first_occurrence);
+                const uint32_t b = owner.at(e.to - model.first_occurrence);
+                const bool a_known = placements[a].reason == PlacementReason::Placed;
+                const bool b_known = placements[b].reason == PlacementReason::Placed;
+                if (a_known == b_known) continue;
+                const uint32_t dst = a_known ? b : a;
+                if (direct_conflict[dst]) continue;
+                const bool from_left = !e.from_forward_to_canonical, to_left = e.to_forward_to_canonical;
+                if (isTerminalSide(terminals, e.from, from_left) || isTerminalSide(terminals, e.to, to_left)) continue;
+                const bool fa = assembly.forward_by_occurrence.at(e.from);
+                const bool fb = assembly.forward_by_occurrence.at(e.to);
+                const bool path_left = a_known ? to_left == fb : from_left == fa;
+                const auto end_id = path_left ? paths[dst].path.front() : paths[dst].path.back();
+                if (end_id != (a_known ? e.to : e.from)) continue;
+                const auto& src = placements[a_known ? a : b];
+                const bool flip = (fa != e.from_forward_to_canonical) != (fb != e.to_forward_to_canonical);
+                neighbors[dst].push_back({src.thread, src.reverse != flip, src.position, e.weighted_support});
+            }
+            for (size_t i = 0; i < paths.size(); ++i) {
+                if (placements[i].reason == PlacementReason::Placed || direct_conflict[i]) continue;
+                placements[i] = locatePath(neighbors[i], true);
+                if (placements[i].reason == PlacementReason::Placed) ++newly_placed;
+            }
+            if (newly_placed == 0) break;
+        }
+        leaf_flank = placeFromLeafFlanks(index.threads, model, assembly, owner, direct_conflict, placements);
+    }
+
+    std::vector<uint32_t> ordered;
+    size_t isolated = 0, direct_thread = 0, direct_strand = 0;
+    size_t neighbor_thread = 0, neighbor_strand = 0, wide = 0;
+    uint64_t isolated_bp = 0, direct_conflict_bp = 0, neighbor_conflict_bp = 0;
+    for (uint32_t i = 0; i < paths.size(); ++i) {
+        switch (placements[i].reason) {
+        case PlacementReason::Placed: ordered.push_back(i); continue;
+        case PlacementReason::NoEvidence: ++isolated; break;
+        case PlacementReason::ThreadConflict: ++(direct_conflict[i] ? direct_thread : neighbor_thread); break;
+        case PlacementReason::StrandConflict: ++(direct_conflict[i] ? direct_strand : neighbor_strand); break;
+        case PlacementReason::WideNeighborhood: ++wide; break;
+        }
+        if (placements[i].reason == PlacementReason::NoEvidence) isolated_bp += lengths[i];
+        else if (direct_conflict[i]) direct_conflict_bp += lengths[i];
+        else neighbor_conflict_bp += lengths[i];
+        assembly.sequences.push_back(std::move(paths[i]));
+    }
+    const size_t unplaced = assembly.sequences.size();
+    std::sort(ordered.begin(), ordered.end(), [&](uint32_t a, uint32_t b) {
+        const auto& x = placements[a];
+        const auto& y = placements[b];
+        if (x.thread != y.thread) return x.thread < y.thread;
+        if (x.position != y.position) return x.position < y.position;
+        if (lengths[a] != lengths[b]) return lengths[a] > lengths[b];
+        return a < b;
+    });
+    size_t joins = 0, groups = 0, terminal_breaks = 0;
+    uint32_t last_thread = kMissingDenseIndex;
+    for (auto i : ordered) {
+        auto& path = paths[i];
+        const auto& p = placements[i];
+        if (p.reverse) {
+            std::reverse(path.path.begin(), path.path.end());
+            std::reverse(path.joins.begin(), path.joins.end());
+            for (auto id : path.path) {
+                auto& forward = assembly.forward_by_occurrence.at(id);
+                forward = !forward;
+            }
+        }
+        const bool same = p.thread == last_thread;
+        if (same && !terminalAt(assembly.sequences.back(), false) && !terminalAt(path, true)) {
+            auto& last = assembly.sequences.back();
+            last.joins.push_back({ReferenceJoinKind::SCAFFOLD, gap, 0});
+            last.joins.insert(last.joins.end(), path.joins.begin(), path.joins.end());
+            last.path.insert(last.path.end(), path.path.begin(), path.path.end());
+            ++joins;
+        } else {
+            if (same) ++terminal_breaks;
+            else ++groups;
+            assembly.sequences.push_back(std::move(path));
+        }
+        last_thread = p.thread;
+    }
+    if (stats) {
+        stats->reference_interval_count -= joins;
+        stats->scaffold_join_count += joins;
+        stats->scaffold_gap_bases += uint64_t(joins) * gap;
+    }
+    spdlog::info("HAL skeleton node={} skeletons={} anchored_paths={} unanchored_paths={} sequences={} scaffold_joins={} "
+        "direct_paths={} hop1={} hop2={} occupied_threads={} terminal_breaks={} no_neighbor={} direct_thread_conflict={} "
+        "direct_strand_conflict={} neighbor_thread_conflict={} neighbor_strand_conflict={} neighbor_wide={} "
+        "hop3={} hop4={} indirect_cuts={} direct_cuts={} pass0a_cuts={} pass0b_cuts={} cut_gap_bp={} "
+        "no_neighbor_bp={} direct_conflict_bp={} neighbor_conflict_bp={} leaf_flank={}",
+        model.genome_name, index.elected, ordered.size(), unplaced, assembly.sequences.size(), joins,
+        direct, hops[0], hops[1], groups, terminal_breaks, isolated, direct_thread, direct_strand,
+        neighbor_thread, neighbor_strand, wide, hops[2], hops[3], cuts.indirect, cuts.direct,
+        cuts.jump_cuts, cut_count - cuts.jump_cuts, cuts.gap_bases, isolated_bp, direct_conflict_bp, neighbor_conflict_bp, leaf_flank);
+}
+
+
+using CopyEnd = std::pair<OccurrenceId, OccurrenceEndSide>;
+using CopyNeighbor = std::tuple<uint8_t, uint64_t, uint8_t>;
+
+CopyEnd copyEnd(const OrientedOccurrence& occurrence, bool left) {
+    return {occurrence.occurrence_id,
+            left == occurrence.forward ? OccurrenceEndSide::LEFT : OccurrenceEndSide::RIGHT};
+}
+
+// The v1.1 copy reconciler uses flanking run identities, including flanks at
+// path-cover boundaries. Preserve those legacy tokens for copy inference only.
+// No sequence, physical join, or adjacency vote is generated here.
+std::map<CopyEnd, CopyNeighbor> copyBoundaryNeighbors(const NodeModel& child) {
+    std::set<CopyEnd> terminals;
+    for (const auto& term : child.terminal_ends) {
+        if (term.supporting_lineages.size() >= 2) terminals.emplace(term.end.occurrence_id, term.end.side);
+    }
+    std::vector<std::pair<CopyEnd, CopyEnd>> free, single;
+    for (const auto& sequence : child.sequences) {
+        size_t begin = 0;
+        for (size_t i = 0; i < sequence.path.size(); ++i) {
+            if (i < sequence.joins.size() && sequence.joins[i].kind != ReferenceJoinKind::SCAFFOLD) continue;
+            auto left = copyEnd(sequence.path[begin], true);
+            auto right = copyEnd(sequence.path[i], false);
+            bool a = terminals.contains(left), b = terminals.contains(right);
+            if (a != b) single.emplace_back(a ? left : right, a ? right : left);
+            else if (!a) free.emplace_back(std::min(left, right), std::max(left, right));
+            begin = i + 1;
+        }
+    }
+    std::sort(free.begin(), free.end());
+    std::sort(single.begin(), single.end());
+    std::map<CopyEnd, CopyNeighbor> neighbors;
+    auto token = [&](CopyEnd end) -> CopyNeighbor {
+        return {1, child.runs.at(modelOccurrence(child, end.first).run_index).run_id,
+                static_cast<uint8_t>(end.second)};
+    };
+    auto link = [&](CopyEnd a, CopyEnd b) {
+        neighbors.emplace(a, token(b));
+        neighbors.emplace(b, token(a));
+    };
+    std::optional<CopyEnd> previous;
+    if (!single.empty()) previous = single.front().second;
+    for (const auto& [left, right] : free) {
+        if (previous) link(*previous, left);
+        previous = right;
+    }
+    if (single.size() >= 2) link(*previous, single[1].second);
+    for (size_t i = 2; i + 1 < single.size(); i += 2) link(single[i].second, single[i+1].second);
+    return neighbors;
+}
+
+
 NodeModel buildNodeModel(
     int node_id,
     const TreeMeta& tree,
@@ -6525,6 +7155,7 @@ NodeModel buildNodeModel(
     const FlatPresenceStorage& run_presence,
     std::unordered_map<int, NodeModel> prior_models,
     const std::unordered_map<std::string, std::vector<LeafOccurrence>>& leaf_paths,
+    const LeafThreads& threads,
     const ExportConfig& config,
     OccurrenceId* next_occurrence_id,
     ExportStats* stats,
@@ -6564,8 +7195,7 @@ NodeModel buildNodeModel(
     model.runs.reserve(candidate_runs.size());
 
     if (!buildSingleCopyMappings(tree, node_id, candidate_runs, prior_models, leaf_paths, model)) {
-        using ContextToken =
-            std::tuple<uint8_t, uint64_t, uint8_t>;
+        using ContextToken = CopyNeighbor;
         using ContextSignature =
             std::pair<ContextToken, ContextToken>;
         struct ContextOccurrence {
@@ -6581,10 +7211,10 @@ NodeModel buildNodeModel(
         };
 
         std::vector<ContextRecord> contexts;
-        const ContextToken terminal_context{0, 0, 0};
         auto add_context_path =
             [&](int child_id,
-                const std::vector<ContextOccurrence>& path) {
+                const std::vector<ContextOccurrence>& path,
+                ContextToken before = {}, ContextToken after = {}) {
                 for (size_t index = 0;
                      index < path.size();
                      ++index) {
@@ -6600,7 +7230,7 @@ NodeModel buildNodeModel(
                                     ? index != 0
                                     : index + 1 < path.size();
                             if (!has_neighbor) {
-                                return terminal_context;
+                                return neighbor_before ? before : after;
                             }
                             const auto& neighbor =
                                 path[neighbor_before
@@ -6673,18 +7303,24 @@ NodeModel buildNodeModel(
                 if (child_model_it == prior_models.end()) {
                     continue;
                 }
-                for (const auto& sequence :
-                     child_model_it->second.sequences) {
+                const auto& child = child_model_it->second;
+                const auto flanks = copyBoundaryNeighbors(child);
+                auto flank = [&](CopyEnd end) {
+                    auto it = flanks.find(end);
+                    return it == flanks.end() ? ContextToken{} : it->second;
+                };
+                for (const auto& sequence : child.sequences) {
                     std::vector<ContextOccurrence> path;
-                    path.reserve(sequence.path.size());
-                    for (const auto& occurrence :
-                         sequence.path) {
-                        path.push_back(ContextOccurrence{
-                            occurrence.run_id,
-                            occurrence.copy_index,
-                            occurrence.forward});
+                    ContextToken before{};
+                    for (size_t i = 0; i < sequence.path.size(); ++i) {
+                        const auto& occurrence = sequence.path[i];
+                        if (path.empty()) before = flank(copyEnd(occurrence, true));
+                        path.push_back({occurrence.run_id, occurrence.copy_index, occurrence.forward});
+                        if (i == sequence.joins.size() || sequence.joins[i].kind == ReferenceJoinKind::SCAFFOLD) {
+                            add_context_path(child_id, path, before, flank(copyEnd(occurrence, false)));
+                            path.clear();
+                        }
                     }
-                    add_context_path(child_id, path);
                 }
             }
         }
@@ -7204,6 +7840,8 @@ NodeModel buildNodeModel(
     size_t edge_count = 0;
     Clock::time_point path_decompose_begin;
     AncestralSequenceAssembly assembly;
+    const uint64_t old_direct = stats ? stats->direct_join_count : 0;
+    const uint64_t old_indirect = stats ? stats->indirect_join_count : 0;
     {
     auto edge_collect_begin = Clock::now();
     auto edges = collectAdjacencySupport(
@@ -7282,11 +7920,17 @@ NodeModel buildNodeModel(
         model.genome_name,
         model.occurrences.size(),
         assembly.sequences.size());
+    const auto skeletons = threads.empty() ? SkeletonIndex{} : electSkeletons(node_id, tree, threads, model, config);
+    scaffoldOnSkeletons(assembly, model, skeletons, edges, config.scaffold_gap_length, stats);
     }
+    if (stats) spdlog::info("HAL path cover node={} direct={} indirect={}", model.genome_name,
+        stats->direct_join_count - old_direct, stats->indirect_join_count - old_indirect);
     size_t supported_occurrence_count = 0;
     for (const auto& sequence : assembly.sequences) {
         supported_occurrence_count += sequence.path.size();
     }
+    if (supported_occurrence_count != model.occurrences.size())
+        throw std::logic_error("Missing assembled occurrence");
     if (assembly.sequences.size() <
         supported_occurrence_count) {
         spdlog::info(
@@ -7398,6 +8042,8 @@ NodeModel buildNodeModel(
                     throw std::overflow_error(
                         "Too many HAL sequences in one ancestor model");
                 }
+                if (model_occurrence.sequence_index != kMissingDenseIndex)
+                    throw std::logic_error("Duplicate assembled occurrence");
                 model_occurrence.sequence_index =
                     static_cast<uint32_t>(
                         model.sequences.size());
@@ -7437,7 +8083,8 @@ void buildNodeModelsOnDisk(
         std::vector<LeafOccurrence>>& leaf_paths,
     const ExportConfig& config,
     ExportStats* stats,
-    DiskNodeModelStore& store) {
+    DiskNodeModelStore& store,
+    const LeafThreads& threads) {
     using Clock = std::chrono::steady_clock;
     OccurrenceId next_occurrence_id = 1;
     for (int node_id : tree.internal_postorder) {
@@ -7475,6 +8122,7 @@ void buildNodeModelsOnDisk(
             run_presence,
             std::move(direct_internal_children),
             leaf_paths,
+            threads,
             config,
             &next_occurrence_id,
             stats,
@@ -7633,567 +8281,137 @@ OccurrenceId mapChildCopyToParentOccurrence(
 }
 
 
-struct ParentProjectedFragment {
-    std::vector<OrientedOccurrence> path;
-    std::vector<ReferenceJoin> joins;
-    size_t parent_sequence_rank = 0;
-    uint64_t parent_begin = 0;
-    uint64_t parent_end = 0;
-    size_t source_sequence_rank = 0;
-    size_t source_fragment_rank = 0;
-};
-
-
-void projectInternalChildContainer(
-    int parent_id,
-    int child_id,
-    std::unordered_map<int, NodeModel>& models,
-    uint32_t scaffold_gap_length,
-    ExportStats* stats) {
-    const auto parent_it = models.find(parent_id);
-    const auto child_it = models.find(child_id);
-    if (parent_it == models.end() ||
-        child_it == models.end()) {
-        throw std::runtime_error(
-            "Missing node model for parent-constrained reference projection");
-    }
-    const NodeModel& parent_model =
-        parent_it->second;
-    NodeModel& child_model =
-        child_it->second;
-
-
-    const size_t old_sequence_count =
-        child_model.sequences.size();
-    uint64_t old_scaffold_join_count = 0;
-    uint64_t old_scaffold_gap_bases = 0;
-    size_t projected_occurrence_count = 0;
-    std::vector<ParentProjectedFragment>
-        fragments;
-    fragments.reserve(
-        child_model.sequences.size());
-
-    std::function<void(
-        SequenceModel&,
-        size_t,
-        size_t,
-        size_t,
-        size_t)>
-        add_fragment;
-    add_fragment =
-        [&](SequenceModel& source,
-            size_t sequence_rank,
-            size_t fragment_rank,
-            size_t begin,
-            size_t end) {
-            if (begin >= end ||
-                end > source.path.size()) {
-                throw std::logic_error(
-                    "Invalid child reference fragment bounds");
-            }
-            ParentProjectedFragment fragment;
-            fragment.path.reserve(end - begin);
-            fragment.joins.reserve(
-                end - begin - 1);
-            fragment.source_sequence_rank =
-                sequence_rank;
-            fragment.source_fragment_rank =
-                fragment_rank;
-            auto find_parent_placement =
-                [&](const OrientedOccurrence& occurrence)
-                    -> const ModelOccurrence& {
-                    const OccurrenceId
-                        parent_occurrence_id =
-                            mapChildCopyToParentOccurrence(
-                                parent_model,
-                                child_id,
-                                occurrence.run_id,
-                                occurrence.copy_index);
-                    const auto& placement =
-                        modelOccurrence(
-                            parent_model,
-                            parent_occurrence_id);
-                    if (placement.sequence_index >=
-                        parent_model.sequences.size()) {
-                        throw std::runtime_error(
-                            "Projected child occurrence has no parent placement");
-                    }
-                    return placement;
-                };
-            auto parent_rank =
-                [&](const OrientedOccurrence& occurrence) {
-                    return static_cast<size_t>(
-                        find_parent_placement(
-                            occurrence)
-                            .sequence_index);
-                };
-            const size_t first_parent_rank =
-                parent_rank(
-                    source.path[begin]);
-            size_t bounded_end = begin + 1;
-            while (bounded_end < end &&
-                   parent_rank(
-                       source.path[bounded_end]) ==
-                       first_parent_rank) {
-                ++bounded_end;
-            }
-            if (bounded_end < end) {
-                add_fragment(
-                    source,
-                    sequence_rank,
-                    fragment_rank,
-                    begin,
-                    bounded_end);
-                add_fragment(
-                    source,
-                    sequence_rank,
-                    fragment_rank + 1,
-                    bounded_end,
-                    end);
-                return;
-            }
-            for (size_t index = begin;
-                 index < end;
-                 ++index) {
-                fragment.path.push_back(
-                    std::move(
-                        source.path[index]));
-            }
-            for (size_t index = begin;
-                 index + 1 < end;
-                 ++index) {
-                if (source.joins[index].kind ==
-                    ReferenceJoinKind::SCAFFOLD) {
-                    throw std::logic_error(
-                        "Child reference fragment retained an artificial scaffold join");
+// Project each child run onto the parent. Order the resulting monotone
+// fragments within each parent sequence, respecting the child's physical ends.
+void projectInternalChildContainer(int parent_id, int child_id,
+        std::unordered_map<int, NodeModel>& models, uint32_t bridge_gap, ExportStats* stats) {
+    const auto& parent = models.at(parent_id);
+    auto& child = models.at(child_id);
+    auto sources = std::move(child.sequences);
+    child.sequences.clear();
+    for (auto& occurrence : child.occurrences) occurrence.sequence_index = kMissingDenseIndex;
+    auto parentPlacement = [&](const OrientedOccurrence& hit) -> const ModelOccurrence& {
+        const auto id = mapChildCopyToParentOccurrence(parent, child_id, hit.run_id, hit.copy_index);
+        const auto& p = modelOccurrence(parent, id);
+        if (p.sequence_index >= parent.sequences.size()) throw std::logic_error("Missing parent placement");
+        return p;
+    };
+    struct Fragment {
+        uint32_t parent;
+        uint64_t parent_begin, parent_end;
+        size_t source, begin, end;
+        bool reverse;
+    };
+    std::vector<Fragment> fragments;
+    size_t changed_parent = 0, changed_strand = 0, changed_order = 0;
+    for (size_t rank = 0; rank < sources.size(); ++rank) {
+        const auto& source = sources[rank];
+        if (source.path.empty() || source.joins.size() != source.path.size() - 1)
+            throw std::logic_error("Invalid child scaffold");
+        for (size_t begin = 0; begin < source.path.size();) {
+            const auto& first = parentPlacement(source.path[begin]);
+            const auto* previous = &first;
+            const bool reverse = first.forward != source.path[begin].forward;
+            size_t end = begin + 1;
+            for (; end < source.path.size(); ++end) {
+                const auto& p = parentPlacement(source.path[end]);
+                if (p.sequence_index != first.sequence_index) { ++changed_parent; break; }
+                if ((p.forward != source.path[end].forward) != reverse) { ++changed_strand; break; }
+                if (reverse ? p.start + p.length > previous->start : previous->start + previous->length > p.start) {
+                    ++changed_order;
+                    break;
                 }
-                fragment.joins.push_back(
-                    std::move(
-                        source.joins[index]));
+                previous = &p;
             }
-
-            bool parent_rank_initialized =
-                false;
-            bool saw_increasing = false;
-            bool saw_decreasing = false;
-            uint64_t previous_parent_start = 0;
-            bool have_previous_parent = false;
-            fragment.parent_begin =
-                std::numeric_limits<uint64_t>::max();
-            fragment.parent_end = 0;
-            for (const auto& occurrence :
-                 fragment.path) {
-                const auto& parent_placement =
-                    find_parent_placement(
-                        occurrence);
-                const size_t occurrence_parent_rank =
-                    parent_rank(
-                        occurrence);
-                if (!parent_rank_initialized) {
-                    fragment
-                        .parent_sequence_rank =
-                        occurrence_parent_rank;
-                    parent_rank_initialized =
-                        true;
-                } else if (
-                    fragment
-                        .parent_sequence_rank !=
-                    occurrence_parent_rank) {
-                    throw std::logic_error(
-                        "Parent-boundary fragment splitting failed");
+            fragments.push_back({first.sequence_index, reverse ? previous->start : first.start,
+                reverse ? first.start + first.length : previous->start + previous->length, rank, begin, end, reverse});
+            if (begin && stats) {
+                const auto& cut = source.joins[begin-1];
+                if (cut.kind == ReferenceJoinKind::SCAFFOLD) --stats->scaffold_join_count;
+                else {
+                    --stats->supported_join_count;
+                    if (cut.kind == ReferenceJoinKind::DIRECT) --stats->direct_join_count;
+                    else --stats->indirect_join_count;
                 }
-                const uint64_t parent_start =
-                    parent_placement.start;
-                const uint64_t parent_length =
-                    parent_placement.length;
-                if (parent_start >
-                    std::numeric_limits<
-                        uint64_t>::max() -
-                        parent_length) {
-                    throw std::overflow_error(
-                        "Projected parent occurrence coordinate overflow");
-                }
-                fragment.parent_begin =
-                    std::min(
-                        fragment.parent_begin,
-                        parent_start);
-                fragment.parent_end =
-                    std::max(
-                        fragment.parent_end,
-                        parent_start +
-                            parent_length);
-                if (have_previous_parent) {
-                    saw_increasing =
-                        saw_increasing ||
-                        parent_start >
-                            previous_parent_start;
-                    saw_decreasing =
-                        saw_decreasing ||
-                        parent_start <
-                            previous_parent_start;
-                }
-                previous_parent_start =
-                    parent_start;
-                have_previous_parent = true;
+                stats->scaffold_gap_bases -= cut.gap_length;
             }
-            if (!parent_rank_initialized) {
-                throw std::logic_error(
-                    "Parent-constrained projection emitted an empty child fragment");
-            }
-            if (saw_decreasing &&
-                !saw_increasing) {
-                std::reverse(
-                    fragment.path.begin(),
-                    fragment.path.end());
-                std::reverse(
-                    fragment.joins.begin(),
-                    fragment.joins.end());
-                for (auto& occurrence :
-                     fragment.path) {
-                    occurrence.forward =
-                        !occurrence.forward;
-                }
-            }
-            projected_occurrence_count +=
-                fragment.path.size();
-            fragments.push_back(
-                std::move(fragment));
-        };
-
-    for (size_t sequence_rank = 0;
-         sequence_rank <
-         child_model.sequences.size();
-         ++sequence_rank) {
-        auto& sequence =
-            child_model.sequences[
-                sequence_rank];
-        if (sequence.path.empty() ||
-            sequence.path.size() !=
-                sequence.joins.size() + 1) {
-            throw std::runtime_error(
-                "Child reference sequence has an invalid path/join layout");
+            begin = end;
         }
-        size_t fragment_begin = 0;
-        size_t fragment_rank = 0;
-        for (size_t join_index = 0;
-             join_index <
-             sequence.joins.size();
-             ++join_index) {
-            const auto& join =
-                sequence.joins[join_index];
-            if (join.kind !=
-                ReferenceJoinKind::SCAFFOLD) {
-                continue;
-            }
-            ++old_scaffold_join_count;
-            old_scaffold_gap_bases +=
-                join.gap_length;
-            add_fragment(
-                sequence,
-                sequence_rank,
-                fragment_rank++,
-                fragment_begin,
-                join_index + 1);
-            fragment_begin =
-                join_index + 1;
+    }
+    if (bridge_gap) {
+        std::sort(fragments.begin(), fragments.end(), [](const auto& a, const auto& b) {
+            // begin is the increasing fragment ordinal within this source.
+            return std::tie(a.parent, a.parent_begin, a.parent_end, a.source, a.begin) <
+                   std::tie(b.parent, b.parent_begin, b.parent_end, b.source, b.begin);
+        });
+    }
+    const auto terminals = confirmedTerminalSides(child);
+    std::array<uint64_t, 3> join_counts{};
+    auto appendJoin = [&](SequenceModel& seq, const ReferenceJoin& j) {
+        seq.joins.push_back(j);
+        ++join_counts.at(static_cast<size_t>(j.kind));
+        if (j.gap_length) {
+            seq.gaps.push_back({seq.dna.size(), j.gap_length});
+            seq.dna.append(j.gap_length, 'N');
         }
-        add_fragment(
-            sequence,
-            sequence_rank,
-            fragment_rank,
-            fragment_begin,
-            sequence.path.size());
-    }
-
-    if (projected_occurrence_count !=
-        child_model.occurrences.size()) {
-        throw std::runtime_error(
-            "Parent-constrained projection did not retain every child occurrence");
-    }
-
-    std::map<
-        size_t,
-        std::vector<ParentProjectedFragment>>
-        fragments_by_parent_sequence;
-    for (auto& fragment : fragments) {
-        fragments_by_parent_sequence[
-            fragment.parent_sequence_rank]
-                .push_back(
-                    std::move(fragment));
-    }
-    std::vector<ParentProjectedFragment>{}
-        .swap(fragments);
-    std::vector<SequenceModel>{}.swap(
-        child_model.sequences);
-    for (auto& occurrence :
-         child_model.occurrences) {
-        occurrence.sequence_index =
-            kMissingDenseIndex;
-    }
-
-    uint64_t new_scaffold_join_count = 0;
-    uint64_t new_scaffold_gap_bases = 0;
-    child_model.sequences.reserve(
-        fragments_by_parent_sequence.size());
-    size_t scaffold_index = 0;
-    for (auto& [parent_rank,
-                parent_fragments] :
-         fragments_by_parent_sequence) {
-        (void)parent_rank;
-        std::sort(
-            parent_fragments.begin(),
-            parent_fragments.end(),
-            [](const auto& lhs,
-               const auto& rhs) {
-                return std::tie(
-                           lhs.parent_begin,
-                           lhs.parent_end,
-                           lhs.source_sequence_rank,
-                           lhs.source_fragment_rank) <
-                       std::tie(
-                           rhs.parent_begin,
-                           rhs.parent_end,
-                           rhs.source_sequence_rank,
-                           rhs.source_fragment_rank);
-            });
-
-        SequenceModel projected;
-        projected.seq_name =
-            formatScaffoldName(
-                child_model.genome_name,
-                scaffold_index++);
-        size_t path_size = 0;
-        size_t nonzero_gap_count = 0;
-        size_t dna_size = 0;
-        for (const auto& fragment :
-             parent_fragments) {
-            if (path_size >
-                std::numeric_limits<size_t>::max() -
-                    fragment.path.size()) {
-                throw std::overflow_error(
-                    "Projected child reference path size overflow");
-            }
-            path_size += fragment.path.size();
-            for (const auto& occurrence :
-                 fragment.path) {
-                const NodeRun* run =
-                    findNodeRun(
-                        child_model,
-                        occurrence.run_id);
-                if (run == nullptr) {
-                    throw std::runtime_error(
-                        "Projected child references an unknown run");
-                }
-                const size_t run_length =
-                    run->dna_length;
-                if (dna_size >
-                    std::numeric_limits<
-                        size_t>::max() -
-                        run_length) {
-                    throw std::overflow_error(
-                        "Projected child reference DNA size overflow");
-                }
-                dna_size += run_length;
-            }
-            for (const auto& join :
-                 fragment.joins) {
-                if (join.gap_length != 0) {
-                    if (nonzero_gap_count ==
-                        std::numeric_limits<size_t>::max()) {
-                        throw std::overflow_error(
-                            "Projected child reference gap count overflow");
-                    }
-                    ++nonzero_gap_count;
-                }
-                if (dna_size >
-                    std::numeric_limits<
-                        size_t>::max() -
-                        join.gap_length) {
-                    throw std::overflow_error(
-                        "Projected child reference gap size overflow");
-                }
-                dna_size +=
-                    join.gap_length;
+    };
+    size_t emitted = 0, bridges = 0, groups = 0, terminal_breaks = 0;
+    uint32_t last_parent = kMissingDenseIndex;
+    for (const auto& f : fragments) {
+        const auto& source = sources[f.source];
+        const auto& head = source.path[f.reverse ? f.end-1 : f.begin];
+        const bool same = last_parent == f.parent;
+        bool join = bridge_gap && same;
+        if (!same) ++groups;
+        if (join) {
+            const auto& tail = child.sequences.back().path.back();
+            if (isTerminalSide(terminals, tail.occurrence_id, !tail.forward) ||
+                isTerminalSide(terminals, head.occurrence_id, head.forward != f.reverse)) {
+                ++terminal_breaks;
+                join = false;
             }
         }
-        if (parent_fragments.size() > 1) {
-            const size_t bridge_count =
-                parent_fragments.size() - 1;
-            if (bridge_count >
-                std::numeric_limits<
-                    size_t>::max() /
-                    scaffold_gap_length ||
-                dna_size >
-                    std::numeric_limits<
-                        size_t>::max() -
-                        bridge_count *
-                            scaffold_gap_length) {
-                throw std::overflow_error(
-                    "Projected child reference scaffold size overflow");
-            }
-            dna_size +=
-                bridge_count *
-                scaffold_gap_length;
-            if (scaffold_gap_length != 0) {
-                if (nonzero_gap_count >
-                    std::numeric_limits<size_t>::max() -
-                        bridge_count) {
-                    throw std::overflow_error(
-                        "Projected child reference gap count overflow");
-                }
-                nonzero_gap_count += bridge_count;
-            }
+        if (join) {
+            appendJoin(child.sequences.back(), {ReferenceJoinKind::SCAFFOLD, bridge_gap, 0});
+            ++bridges;
+        } else {
+            const auto rank = child.sequences.size();
+            if (rank >= kMissingDenseIndex) throw std::overflow_error("Too many projected sequences");
+            auto& seq = child.sequences.emplace_back();
+            seq.seq_name = formatScaffoldName(child.genome_name, rank);
         }
-        projected.path.reserve(path_size);
-        if (path_size != 0) {
-            projected.joins.reserve(
-                path_size - 1);
+        auto& seq = child.sequences.back();
+        for (size_t offset = 0; offset < f.end-f.begin; ++offset) {
+            const size_t i = f.reverse ? f.end-1-offset : f.begin+offset;
+            if (offset) appendJoin(seq, source.joins[f.reverse ? i : i-1]);
+            auto hit = source.path[i];
+            hit.forward = hit.forward != f.reverse;
+            auto& placement = modelOccurrence(child, hit.occurrence_id);
+            if (placement.sequence_index != kMissingDenseIndex) throw std::logic_error("Duplicate projected occurrence");
+            const auto& run = child.runs.at(placement.run_index);
+            placement.sequence_index = static_cast<uint32_t>(child.sequences.size()-1);
+            placement.start = seq.dna.size();
+            placement.length = run.dna_length;
+            placement.forward = hit.forward;
+            appendPlacedDNA(seq.dna, child.runDNA(run), hit.forward);
+            seq.path.push_back(hit);
+            ++emitted;
         }
-        projected.gaps.reserve(
-            nonzero_gap_count);
-        projected.dna.reserve(dna_size);
-        uint64_t cursor = 0;
-
-        auto append_join =
-            [&](const ReferenceJoin& join) {
-                if (projected.path.empty()) {
-                    throw std::logic_error(
-                        "Projected child reference begins with a join");
-                }
-                projected.joins.push_back(
-                    join);
-                if (join.gap_length != 0) {
-                    projected.gaps.push_back(
-                        SequenceGap{
-                            cursor,
-                            join.gap_length});
-                    projected.dna.append(
-                        join.gap_length,
-                        'N');
-                    cursor +=
-                        join.gap_length;
-                }
-            };
-        bool first_fragment = true;
-        for (auto& fragment :
-             parent_fragments) {
-            if (!first_fragment) {
-                append_join(
-                    ReferenceJoin{
-                        ReferenceJoinKind::
-                            SCAFFOLD,
-                        scaffold_gap_length,
-                        0.0L});
-                ++new_scaffold_join_count;
-                new_scaffold_gap_bases +=
-                    scaffold_gap_length;
-            }
-            first_fragment = false;
-            for (size_t occurrence_index = 0;
-                 occurrence_index <
-                 fragment.path.size();
-                 ++occurrence_index) {
-                if (occurrence_index != 0) {
-                    append_join(
-                        fragment.joins[
-                            occurrence_index -
-                            1]);
-                }
-                auto occurrence =
-                    std::move(
-                        fragment.path[
-                            occurrence_index]);
-                const NodeRun* run =
-                    findNodeRun(
-                        child_model,
-                        occurrence.run_id);
-                if (run == nullptr) {
-                    throw std::runtime_error(
-                        "Projected child references an unknown run");
-                }
-                appendPlacedDNA(projected.dna, child_model.runDNA(*run), occurrence.forward);
-                auto& placement =
-                    modelOccurrence(
-                        child_model,
-                        occurrence.occurrence_id);
-                if (placement.sequence_index !=
-                    kMissingDenseIndex) {
-                    throw std::runtime_error(
-                        "Parent-constrained projection duplicated a child occurrence");
-                }
-                if (child_model.sequences.size() >=
-                    static_cast<size_t>(
-                        kMissingDenseIndex)) {
-                    throw std::overflow_error(
-                        "Too many projected HAL sequences");
-                }
-                placement.sequence_index =
-                    static_cast<uint32_t>(
-                        child_model.sequences.size());
-                placement.start = cursor;
-                placement.length =
-                    static_cast<uint32_t>(
-                        run->dna_length);
-                placement.forward =
-                    occurrence.forward;
-                projected.path.push_back(
-                    std::move(occurrence));
-                cursor += run->dna_length;
-            }
-        }
-        if (projected.path.empty() ||
-            projected.path.size() !=
-                projected.joins.size() + 1 ||
-            projected.dna.size() != cursor) {
-            throw std::runtime_error(
-                "Parent-constrained projection emitted an invalid child reference sequence");
-        }
-        child_model.sequences.push_back(
-            std::move(projected));
+        last_parent = f.parent;
     }
-
-    if (std::any_of(
-            child_model.occurrences.begin(),
-            child_model.occurrences.end(),
-            [](const ModelOccurrence& occurrence) {
-                return occurrence.sequence_index ==
-                       kMissingDenseIndex;
-            })) {
-        throw std::runtime_error(
-            "Parent-constrained projection lost a child occurrence placement");
+    if (emitted != child.occurrences.size()) throw std::logic_error("Missing projected occurrence");
+    if (stats) {
+        if (stats->reference_interval_count < sources.size()) throw std::logic_error("Invalid projection interval count");
+        stats->reference_interval_count -= sources.size();
+        stats->reference_interval_count += child.sequences.size();
+        stats->scaffold_join_count += bridges;
+        stats->scaffold_gap_bases += uint64_t(bridges) * bridge_gap;
     }
-    if (stats != nullptr) {
-        if (stats->reference_interval_count <
-                old_sequence_count ||
-            stats->scaffold_join_count <
-                old_scaffold_join_count ||
-            stats->scaffold_gap_bases <
-                old_scaffold_gap_bases) {
-            throw std::logic_error(
-                "HAL export statistics underflow during parent-constrained projection");
-        }
-        stats->reference_interval_count -=
-            old_sequence_count;
-        stats->reference_interval_count +=
-            child_model.sequences.size();
-        stats->scaffold_join_count -=
-            old_scaffold_join_count;
-        stats->scaffold_join_count +=
-            new_scaffold_join_count;
-        stats->scaffold_gap_bases -=
-            old_scaffold_gap_bases;
-        stats->scaffold_gap_bases +=
-            new_scaffold_gap_bases;
-    }
-    spdlog::info(
-        "HAL export projected {} supported fragments into {} parent-constrained reference intervals for {}",
-        old_scaffold_join_count +
-            old_sequence_count,
-        child_model.sequences.size(),
-        child_model.genome_name);
+    spdlog::info("HAL projected node={} sequences={} direct={} indirect={} scaffold={} fragments={} "
+        "parent_changes={} strand_changes={} order_breaks={} parent_groups={} terminal_breaks={} bridges={}",
+        child.genome_name, child.sequences.size(), join_counts[0], join_counts[1], join_counts[2], fragments.size(),
+        changed_parent, changed_strand, changed_order, groups, terminal_breaks, bridges);
 }
-
-
 
 
 void appendInternalChildTopEmissions(
@@ -10375,7 +10593,6 @@ AncestralSequenceAssembly buildAncestralSequenceAssemblyImpl(
     AncestralSequenceAssembly assembly;
     uint64_t direct_join_count = 0;
     uint64_t indirect_join_count = 0;
-    uint64_t scaffold_join_count = 0;
     uint64_t gap_bases = 0;
     auto materialize_paths = [&]<typename EdgeIndex>() {
         std::vector<EdgeIndex> admissible_edges;
@@ -10548,314 +10765,6 @@ AncestralSequenceAssembly buildAncestralSequenceAssemblyImpl(
         materialize_paths.template operator()<uint64_t>();
     }
 
-    std::vector<AncestralSequencePath> reference_paths =
-        std::move(assembly.sequences);
-    for (const auto& sequence : reference_paths) {
-        if (sequence.path.empty()) {
-            throw std::runtime_error(
-                "Evidence-constrained path cover emitted an empty reference interval");
-        }
-    }
-    assembly.sequences.clear();
-    assembly.sequences.reserve(paths.paths.size());
-
-    auto endpoint =
-        [&](const AncestralSequencePath& sequence,
-            bool left) {
-            const OccurrenceId occurrence_id =
-                left ? sequence.path.front()
-                     : sequence.path.back();
-            const bool forward =
-                assembly.forward_by_occurrence.at(
-                    occurrence_id);
-            return EndKey{
-                occurrence_id,
-                static_cast<uint8_t>(
-                    left
-                        ? (forward
-                               ? OccurrenceEndSide::LEFT
-                               : OccurrenceEndSide::RIGHT)
-                        : (forward
-                               ? OccurrenceEndSide::RIGHT
-                               : OccurrenceEndSide::LEFT))};
-        };
-    auto reverse_path =
-        [&](AncestralSequencePath& sequence) {
-            std::reverse(
-                sequence.path.begin(),
-                sequence.path.end());
-            std::reverse(
-                sequence.joins.begin(),
-                sequence.joins.end());
-            for (OccurrenceId occurrence_id :
-                 sequence.path) {
-                auto& forward =
-                    assembly
-                        .forward_by_occurrence
-                        .at(occurrence_id);
-                forward = !forward;
-            }
-        };
-    auto orient_canonically =
-        [&](AncestralSequencePath& sequence) {
-            if (endpoint(sequence, false) <
-                endpoint(sequence, true)) {
-                reverse_path(sequence);
-            }
-        };
-    auto append_scaffold =
-        [&](AncestralSequencePath& merged,
-            AncestralSequencePath&& next) {
-            if (confirmed_terminal_ends.contains(
-                    endpoint(merged, false)) ||
-                confirmed_terminal_ends.contains(
-                    endpoint(next, true))) {
-                throw std::logic_error(
-                    "Reference scaffold attempted to consume a confirmed terminal end");
-            }
-            merged.joins.push_back(
-                ReferenceJoin{
-                    ReferenceJoinKind::SCAFFOLD,
-                    scaffold_gap_length,
-                    0.0L});
-            merged.path.insert(
-                merged.path.end(),
-                std::make_move_iterator(
-                    next.path.begin()),
-                std::make_move_iterator(
-                    next.path.end()));
-            merged.joins.insert(
-                merged.joins.end(),
-                std::make_move_iterator(
-                    next.joins.begin()),
-                std::make_move_iterator(
-                    next.joins.end()));
-            ++scaffold_join_count;
-            gap_bases += scaffold_gap_length;
-        };
-    auto stable_path_less =
-        [&](const AncestralSequencePath& lhs,
-            const AncestralSequencePath& rhs) {
-            return std::tuple{
-                       endpoint(lhs, true),
-                       endpoint(lhs, false)} <
-                   std::tuple{
-                       endpoint(rhs, true),
-                       endpoint(rhs, false)};
-        };
-
-    {
-        auto& sequences = reference_paths;
-        std::vector<AncestralSequencePath>
-            closed_paths;
-        std::vector<AncestralSequencePath>
-            single_terminal_paths;
-        std::vector<AncestralSequencePath>
-            free_paths;
-        closed_paths.reserve(sequences.size());
-        single_terminal_paths.reserve(
-            sequences.size());
-        free_paths.reserve(sequences.size());
-        for (auto& sequence : sequences) {
-            const bool left_terminal =
-                confirmed_terminal_ends.contains(
-                    endpoint(sequence, true));
-            const bool right_terminal =
-                confirmed_terminal_ends.contains(
-                    endpoint(sequence, false));
-            if (left_terminal &&
-                right_terminal) {
-                orient_canonically(sequence);
-                closed_paths.push_back(
-                    std::move(sequence));
-            } else if (left_terminal ||
-                       right_terminal) {
-                single_terminal_paths.push_back(
-                    std::move(sequence));
-            } else {
-                orient_canonically(sequence);
-                free_paths.push_back(
-                    std::move(sequence));
-            }
-        }
-        std::sort(
-            closed_paths.begin(),
-            closed_paths.end(),
-            stable_path_less);
-        std::sort(
-            free_paths.begin(),
-            free_paths.end(),
-            stable_path_less);
-        std::sort(
-            single_terminal_paths.begin(),
-            single_terminal_paths.end(),
-            [&](const auto& lhs,
-                const auto& rhs) {
-                const EndKey lhs_left =
-                    endpoint(lhs, true);
-                const EndKey lhs_right =
-                    endpoint(lhs, false);
-                const EndKey rhs_left =
-                    endpoint(rhs, true);
-                const EndKey rhs_right =
-                    endpoint(rhs, false);
-                const EndKey lhs_terminal =
-                    confirmed_terminal_ends
-                            .contains(lhs_left)
-                        ? lhs_left
-                        : lhs_right;
-                const EndKey rhs_terminal =
-                    confirmed_terminal_ends
-                            .contains(rhs_left)
-                        ? rhs_left
-                        : rhs_right;
-                const EndKey lhs_free =
-                    lhs_terminal == lhs_left
-                        ? lhs_right
-                        : lhs_left;
-                const EndKey rhs_free =
-                    rhs_terminal == rhs_left
-                        ? rhs_right
-                        : rhs_left;
-                return std::tie(
-                           lhs_terminal,
-                           lhs_free) <
-                       std::tie(
-                           rhs_terminal,
-                           rhs_free);
-            });
-
-        std::vector<AncestralSequencePath>
-            component_sequences;
-        component_sequences.reserve(
-            closed_paths.size() +
-            (single_terminal_paths.size() + 1) /
-                2 +
-            static_cast<size_t>(
-                single_terminal_paths.empty() &&
-                !free_paths.empty()));
-        for (auto& sequence : closed_paths) {
-            component_sequences.push_back(
-                std::move(sequence));
-        }
-        auto orient_terminal_left =
-            [&](AncestralSequencePath& sequence) {
-                if (!confirmed_terminal_ends
-                         .contains(
-                             endpoint(sequence,
-                                      true))) {
-                    reverse_path(sequence);
-                }
-                if (!confirmed_terminal_ends
-                         .contains(
-                             endpoint(sequence,
-                                      true)) ||
-                    confirmed_terminal_ends
-                        .contains(
-                            endpoint(sequence,
-                                     false))) {
-                    throw std::logic_error(
-                        "Expected exactly one confirmed terminal path end");
-                }
-            };
-        auto orient_terminal_right =
-            [&](AncestralSequencePath& sequence) {
-                if (!confirmed_terminal_ends
-                         .contains(
-                             endpoint(sequence,
-                                      false))) {
-                    reverse_path(sequence);
-                }
-                if (!confirmed_terminal_ends
-                         .contains(
-                             endpoint(sequence,
-                                      false)) ||
-                    confirmed_terminal_ends
-                        .contains(
-                            endpoint(sequence,
-                                     true))) {
-                    throw std::logic_error(
-                        "Expected exactly one confirmed terminal path end");
-                }
-            };
-        auto append_all_free_paths =
-            [&](AncestralSequencePath& merged) {
-                for (auto& free_path :
-                     free_paths) {
-                    append_scaffold(
-                        merged,
-                        std::move(free_path));
-                }
-                free_paths.clear();
-            };
-
-        if (single_terminal_paths.empty()) {
-            if (!free_paths.empty()) {
-                AncestralSequencePath merged =
-                    std::move(free_paths.front());
-                for (size_t index = 1;
-                     index < free_paths.size();
-                     ++index) {
-                    append_scaffold(
-                        merged,
-                        std::move(
-                            free_paths[index]));
-                }
-                component_sequences.push_back(
-                    std::move(merged));
-            }
-        } else {
-            size_t index = 0;
-            for (;
-                 index + 1 <
-                 single_terminal_paths.size();
-                 index += 2) {
-                AncestralSequencePath merged =
-                    std::move(
-                        single_terminal_paths[
-                            index]);
-                orient_terminal_left(merged);
-                if (index == 0) {
-                    append_all_free_paths(
-                        merged);
-                }
-                auto right =
-                    std::move(
-                        single_terminal_paths[
-                            index + 1]);
-                orient_terminal_right(right);
-                append_scaffold(
-                    merged,
-                    std::move(right));
-                component_sequences.push_back(
-                    std::move(merged));
-            }
-            if (index <
-                single_terminal_paths.size()) {
-                AncestralSequencePath merged =
-                    std::move(
-                        single_terminal_paths[
-                            index]);
-                orient_terminal_left(merged);
-                if (index == 0) {
-                    append_all_free_paths(
-                        merged);
-                }
-                component_sequences.push_back(
-                    std::move(merged));
-            }
-        }
-        std::sort(
-            component_sequences.begin(),
-            component_sequences.end(),
-            stable_path_less);
-        for (auto& sequence :
-             component_sequences) {
-            assembly.sequences.push_back(
-                std::move(sequence));
-        }
-    }
-
     if (stats != nullptr) {
         stats->path_vertex_count +=
             occurrence_ids.size();
@@ -10874,8 +10783,6 @@ AncestralSequenceAssembly buildAncestralSequenceAssemblyImpl(
             direct_join_count;
         stats->indirect_join_count +=
             indirect_join_count;
-        stats->scaffold_join_count +=
-            scaffold_join_count;
         stats->scaffold_gap_bases +=
             gap_bases;
     }
@@ -10994,6 +10901,9 @@ void exportToHal(
                 "Missing soft-mask index for leaf genome: " + species);
         }
     }
+    if (!(config.proportion_unaligned_bases_for_new_chromosome >= 0.0 &&
+          config.proportion_unaligned_bases_for_new_chromosome <= 1.0))
+        throw std::invalid_argument("Skeleton novelty fraction must be in [0, 1]");
     if (config.adjacency_theta < 0.0 ||
         config.adjacency_theta > 1.0) {
         throw std::invalid_argument(
@@ -11152,6 +11062,9 @@ void exportToHal(
 
 
     auto leaf_paths = buildLeafPaths(runs, run_storage, config.parallel_threads);
+    const char* override = std::getenv("RAMAX_HAL_SKELETON_SCAFFOLDING");
+    const bool enabled = config.enable_skeleton_scaffolding && (!override || std::string_view(override) != "0");
+    const auto threads = enabled ? indexLeafThreads(tree, prepared.managerSequences(), leaf_paths) : LeafThreads{};
     auto build_models_begin = Clock::now();
     DiskNodeModelStore model_store(
         prepared.spoolPath().parent_path());
@@ -11162,7 +11075,8 @@ void exportToHal(
         leaf_paths,
         config,
         &local_stats,
-        model_store);
+        model_store,
+        threads);
     local_stats.build_models_ms =
         static_cast<uint64_t>(
             std::chrono::duration_cast<
@@ -11226,7 +11140,7 @@ void exportToHal(
                     node_id,
                     child_id,
                     models,
-                    config.scaffold_gap_length,
+                    enabled ? config.scaffold_gap_length : 0,
                     &local_stats);
                 auto& projected = models.at(child_id);
                 projected.has_materialized_sequence_dna = true;
