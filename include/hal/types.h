@@ -41,6 +41,9 @@ struct ExportConfig {
     uint64_t min_length_for_chromosome = 1000000;
     double proportion_unaligned_bases_for_new_chromosome = 0.95;
     bool enable_skeleton_scaffolding = true;
+    uint64_t unplaced_short_max_bp = 10000;
+    uint64_t unplaced_bin_cap_bp = 5000000;
+    bool merge_short_unplaced = true;
 };
 
 struct ExportStats {

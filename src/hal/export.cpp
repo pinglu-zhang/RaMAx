@@ -6693,7 +6693,7 @@ uint64_t weightedAnchorPosition(std::span<SkeletonVote> votes, long double weigh
     return votes.back().position;
 }
 
-SkeletonPlacement locatePath(std::vector<SkeletonVote>& votes, bool from_neighbors) {
+SkeletonPlacement locatePath(std::vector<SkeletonVote>& votes, bool from_neighbors, bool weak = false) {
     SkeletonPlacement p;
     if (votes.empty()) return p;
     // Any 80% majority survives weighted pairwise cancellation. Verify both
@@ -6714,7 +6714,7 @@ SkeletonPlacement locatePath(std::vector<SkeletonVote>& votes, bool from_neighbo
         if (v.thread == candidate) strand[v.reverse] += v.weight;
     }
     const long double on_thread = strand[0] + strand[1];
-    if (on_thread * 5 < total * 4) {
+    if (weak ? on_thread * 2 <= total : on_thread * 5 < total * 4) {
         p.reason = PlacementReason::ThreadConflict;
         return p;
     }
@@ -6869,9 +6869,50 @@ struct LeafFlank {
     bool reverse;
 };
 
+// A vote set that lacks a majority still takes precedence over weaker sources.
+using ShortVotes = std::unordered_map<uint32_t, SkeletonPlacement>;
+
+struct LeafLocation {
+    uint32_t thread = kMissingDenseIndex;
+    uint64_t position = 0;
+};
+
+std::unordered_map<uint32_t, LeafLocation> shortLeafLocations(
+        const SkeletonIndex& index, const NodeModel& model, const std::vector<uint32_t>& owner,
+        const std::vector<SkeletonPlacement>& placements, const std::vector<uint64_t>& lengths, uint64_t limit) {
+    std::unordered_map<uint32_t, std::vector<SkeletonVote>> hits;
+    for (uint32_t thread = 0; thread < index.threads.size(); ++thread) {
+        for (const auto& hit : index.threads[thread].hits) {
+            const auto r = model.run_index_by_id.at(hit.run_id);
+            if (r == kMissingDenseIndex || model.runs[r].occurrence_count != 1) continue;
+            const auto path = owner.at(model.runs[r].first_occurrence - model.first_occurrence);
+            if (placements[path].reason != PlacementReason::Placed && lengths[path] < limit)
+                hits[path].push_back({thread, false, hit.span->start + hit.span->length / 2,
+                                      static_cast<long double>(hit.span->length)});
+        }
+    }
+    std::unordered_map<uint32_t, LeafLocation> result;
+    for (auto& [path, votes] : hits) {
+        std::sort(votes.begin(), votes.end(), [](const auto& a, const auto& b) { return a.thread < b.thread; });
+        long double best = 0;
+        for (size_t begin = 0; begin < votes.size();) {
+            size_t end = begin;
+            long double bp = 0;
+            while (end < votes.size() && votes[end].thread == votes[begin].thread) bp += votes[end++].weight;
+            if (bp > best) {
+                best = bp;
+                result[path] = {votes[begin].thread, weightedAnchorPosition(std::span(votes).subspan(begin, end-begin), bp)};
+            }
+            begin = end;
+        }
+    }
+    return result;
+}
+
 size_t placeFromLeafFlanks(const std::vector<SkeletonThread>& threads, const NodeModel& model,
         const AncestralSequenceAssembly& assembly, const std::vector<uint32_t>& owner,
-        const std::vector<bool>& direct_conflict, std::vector<SkeletonPlacement>& placements) {
+        const std::vector<bool>& direct_conflict, std::vector<SkeletonPlacement>& placements,
+        ShortVotes& weak, const std::vector<uint64_t>& lengths, uint64_t limit) {
     auto singleCopy = [&](const LeafOccurrence& hit) -> const NodeRun* {
         if (hit.run_id >= model.run_index_by_id.size()) return nullptr;
         const auto run = model.run_index_by_id[hit.run_id];
@@ -6937,6 +6978,8 @@ size_t placeFromLeafFlanks(const std::vector<SkeletonThread>& threads, const Nod
     for (size_t i = 0; i < votes.size(); ++i) {
         if (votes[i].empty()) continue;
         const auto candidate = locatePath(votes[i], true);
+        if (lengths[i] < limit && candidate.reason != PlacementReason::Placed && !weak.contains(i))
+            weak.emplace(i, locatePath(votes[i], false, true));
         if (candidate.reason == PlacementReason::Placed) {
             placements[i] = candidate;
             ++placed;
@@ -6949,7 +6992,10 @@ size_t placeFromLeafFlanks(const std::vector<SkeletonThread>& threads, const Nod
 
 void scaffoldOnSkeletons(AncestralSequenceAssembly& assembly, const NodeModel& model,
         const SkeletonIndex& index, const std::vector<EdgeSupport>& edges,
-        uint32_t gap, ExportStats* stats) {
+        uint32_t gap, ExportStats* stats, const ExportConfig& config) {
+    const char* setting = std::getenv("RAMAX_HAL_MERGE_SHORT_UNPLACED");
+    const bool merge = config.merge_short_unplaced && (!setting || std::string_view(setting) != "0") && !index.anchors.empty();
+    const uint64_t limit = merge ? config.unplaced_short_max_bp : 0;
     SkeletonCuts cuts;
     auto paths = splitSkeletonPaths(std::move(assembly.sequences), model, index, assembly, cuts);
     const auto cut_count = cuts.direct + cuts.indirect;
@@ -6975,7 +7021,9 @@ void scaffoldOnSkeletons(AncestralSequenceAssembly& assembly, const NodeModel& m
     std::vector<bool> direct_conflict(paths.size());
     size_t direct = 0;
     std::array<size_t, 4> hops{};
-    size_t leaf_flank = 0;
+    size_t leaf_flank = 0, short_weak = 0;
+    std::unordered_map<uint32_t, LeafLocation> locations;
+    ShortVotes weak;
     if (!index.anchors.empty()) {
         std::vector<uint32_t> owner(model.occurrences.size());
         std::vector<SkeletonVote> votes;
@@ -6990,7 +7038,10 @@ void scaffoldOnSkeletons(AncestralSequenceAssembly& assembly, const NodeModel& m
             }
             placements[i] = locatePath(votes, false);
             if (placements[i].reason == PlacementReason::Placed) ++direct;
-            else direct_conflict[i] = !votes.empty();
+            else if (!votes.empty()) {
+                direct_conflict[i] = true;
+                if (lengths[i] < limit) weak.emplace(i, locatePath(votes, false, true));
+            }
         }
         // Synchronous propagation. Endpoints of an insertion may touch the
         // interior of an anchored path. Direct chimeric evidence is binding.
@@ -7020,13 +7071,22 @@ void scaffoldOnSkeletons(AncestralSequenceAssembly& assembly, const NodeModel& m
                 if (placements[i].reason == PlacementReason::Placed || direct_conflict[i]) continue;
                 placements[i] = locatePath(neighbors[i], true);
                 if (placements[i].reason == PlacementReason::Placed) ++newly_placed;
+                else if (lengths[i] < limit && !neighbors[i].empty())
+                    weak[i] = locatePath(neighbors[i], false, true);
             }
             if (newly_placed == 0) break;
         }
-        leaf_flank = placeFromLeafFlanks(index.threads, model, assembly, owner, direct_conflict, placements);
+        leaf_flank = placeFromLeafFlanks(index.threads, model, assembly, owner, direct_conflict, placements, weak, lengths, limit);
+        for (const auto& [path, candidate] : weak) {
+            if (placements[path].reason != PlacementReason::Placed && candidate.reason == PlacementReason::Placed) {
+                placements[path] = candidate;
+                ++short_weak;
+            }
+        }
+        if (limit) locations = shortLeafLocations(index, model, owner, placements, lengths, limit);
     }
 
-    std::vector<uint32_t> ordered;
+    std::vector<uint32_t> ordered, short_paths;
     size_t isolated = 0, direct_thread = 0, direct_strand = 0;
     size_t neighbor_thread = 0, neighbor_strand = 0, wide = 0;
     uint64_t isolated_bp = 0, direct_conflict_bp = 0, neighbor_conflict_bp = 0;
@@ -7041,9 +7101,17 @@ void scaffoldOnSkeletons(AncestralSequenceAssembly& assembly, const NodeModel& m
         if (placements[i].reason == PlacementReason::NoEvidence) isolated_bp += lengths[i];
         else if (direct_conflict[i]) direct_conflict_bp += lengths[i];
         else neighbor_conflict_bp += lengths[i];
-        assembly.sequences.push_back(std::move(paths[i]));
+        if (lengths[i] < limit && lengths[i] <= config.unplaced_bin_cap_bp) short_paths.push_back(i);
+        else assembly.sequences.push_back(std::move(paths[i]));
     }
-    const size_t unplaced = assembly.sequences.size();
+    const size_t unplaced_long = assembly.sequences.size();
+    const size_t unplaced = unplaced_long + short_paths.size();
+    auto locationKey = [&](uint32_t i) {
+        const auto it = locations.find(i);
+        const auto loc = it == locations.end() ? LeafLocation{} : it->second;
+        return std::tuple{loc.thread, loc.position, i};
+    };
+    std::sort(short_paths.begin(), short_paths.end(), [&](auto a, auto b) { return locationKey(a) < locationKey(b); });
     std::sort(ordered.begin(), ordered.end(), [&](uint32_t a, uint32_t b) {
         const auto& x = placements[a];
         const auto& y = placements[b];
@@ -7053,6 +7121,28 @@ void scaffoldOnSkeletons(AncestralSequenceAssembly& assembly, const NodeModel& m
         return a < b;
     });
     size_t joins = 0, groups = 0, terminal_breaks = 0;
+    auto appendPath = [&](const AncestralSequencePath& path) {
+        auto& last = assembly.sequences.back();
+        last.joins.push_back({ReferenceJoinKind::SCAFFOLD, gap, 0});
+        last.joins.insert(last.joins.end(), path.joins.begin(), path.joins.end());
+        last.path.insert(last.path.end(), path.path.begin(), path.path.end());
+        ++joins;
+    };
+    size_t bins = 0;
+    uint64_t bin_bp = 0;
+    for (auto i : short_paths) {
+        auto& path = paths[i];
+        const auto remaining = config.unplaced_bin_cap_bp - bin_bp;
+        if (bins && gap <= remaining && lengths[i] <= remaining - gap &&
+            !terminalAt(assembly.sequences.back(), false) && !terminalAt(path, true)) {
+            appendPath(path);
+            bin_bp += gap + lengths[i];
+        } else {
+            assembly.sequences.push_back(std::move(path));
+            bin_bp = lengths[i];
+            ++bins;
+        }
+    }
     uint32_t last_thread = kMissingDenseIndex;
     for (auto i : ordered) {
         auto& path = paths[i];
@@ -7067,11 +7157,7 @@ void scaffoldOnSkeletons(AncestralSequenceAssembly& assembly, const NodeModel& m
         }
         const bool same = p.thread == last_thread;
         if (same && !terminalAt(assembly.sequences.back(), false) && !terminalAt(path, true)) {
-            auto& last = assembly.sequences.back();
-            last.joins.push_back({ReferenceJoinKind::SCAFFOLD, gap, 0});
-            last.joins.insert(last.joins.end(), path.joins.begin(), path.joins.end());
-            last.path.insert(last.path.end(), path.path.begin(), path.path.end());
-            ++joins;
+            appendPath(path);
         } else {
             if (same) ++terminal_breaks;
             else ++groups;
@@ -7088,11 +7174,11 @@ void scaffoldOnSkeletons(AncestralSequenceAssembly& assembly, const NodeModel& m
         "direct_paths={} hop1={} hop2={} occupied_threads={} terminal_breaks={} no_neighbor={} direct_thread_conflict={} "
         "direct_strand_conflict={} neighbor_thread_conflict={} neighbor_strand_conflict={} neighbor_wide={} "
         "hop3={} hop4={} indirect_cuts={} direct_cuts={} pass0a_cuts={} pass0b_cuts={} cut_gap_bp={} "
-        "no_neighbor_bp={} direct_conflict_bp={} neighbor_conflict_bp={} leaf_flank={}",
+        "no_neighbor_bp={} direct_conflict_bp={} neighbor_conflict_bp={} leaf_flank={} short_weak={} unplaced_binned={} unplaced_bins={} unplaced_long={}",
         model.genome_name, index.elected, ordered.size(), unplaced, assembly.sequences.size(), joins,
         direct, hops[0], hops[1], groups, terminal_breaks, isolated, direct_thread, direct_strand,
         neighbor_thread, neighbor_strand, wide, hops[2], hops[3], cuts.indirect, cuts.direct,
-        cuts.jump_cuts, cut_count - cuts.jump_cuts, cuts.gap_bases, isolated_bp, direct_conflict_bp, neighbor_conflict_bp, leaf_flank);
+        cuts.jump_cuts, cut_count - cuts.jump_cuts, cuts.gap_bases, isolated_bp, direct_conflict_bp, neighbor_conflict_bp, leaf_flank, short_weak, short_paths.size(), bins, unplaced_long);
 }
 
 
@@ -7921,7 +8007,7 @@ NodeModel buildNodeModel(
         model.occurrences.size(),
         assembly.sequences.size());
     const auto skeletons = threads.empty() ? SkeletonIndex{} : electSkeletons(node_id, tree, threads, model, config);
-    scaffoldOnSkeletons(assembly, model, skeletons, edges, config.scaffold_gap_length, stats);
+    scaffoldOnSkeletons(assembly, model, skeletons, edges, config.scaffold_gap_length, stats, config);
     }
     if (stats) spdlog::info("HAL path cover node={} direct={} indirect={}", model.genome_name,
         stats->direct_join_count - old_direct, stats->indirect_join_count - old_indirect);
