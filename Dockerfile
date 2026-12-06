@@ -1,4 +1,4 @@
-ARG RAMAX_VERSION=1.1.2
+ARG RAMAX_VERSION=1.1.3
 
 FROM mambaorg/micromamba:2.3.2 AS alignment-tools
 

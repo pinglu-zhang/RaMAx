@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.3 - 2026-12-06
+
+- Assemble HAL ancestral sequences on elected descendant leaf coordinate
+  skeletons with chimeric-join cutting, unique-anchor placement, bounded
+  adjacency propagation, leaf-flanking interpolation, and monotone
+  parent-coordinate child projection.
+- Place short (< 10 kb) ancestral fragments with strict majority backbone
+  support onto elected skeletons and pack remaining short unplaced fragments
+  into ordered <= 5 Mb bins bridged by 10N gaps while splitting at confirmed
+  terminal ends (`RAMAX_HAL_MERGE_SHORT_UNPLACED=0` restores strict layout).
+- Disable HDF5 object timestamps on exported HAL arrays for deterministic
+  binary output across thread counts.
+
 ## 1.1.2 - 2026-11-30
 
 - Accelerate suffix-array indexing and exact anchor search with dense SeqPro ID
