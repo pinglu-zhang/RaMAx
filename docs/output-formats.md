@@ -78,10 +78,21 @@ hits on each descendant leaf sequence. It interpolates between agreeing placed
 flanks within 1 Mb on the backbone and within 1 Mb on either side of the leaf
 hit. At a sequence end, one flank within 100 kb can supply a vote. These votes
 follow the same backbone, orientation and span requirements as adjacency votes.
-Conflicting direct placements remain separate.
+During strict placement, conflicting direct placements remain unplaced.
 Paths on a backbone are ordered by median coordinate and bridged with ten Ns
 at free ends. Child paths are split into monotone parent-coordinate fragments,
 ordered within each parent sequence, and bridged at free child ends.
+After strict placement, paths shorter than 10,000 bases can use a strict
+majority of backbone support. The first available evidence comes from direct
+anchors, then adjacency, then leaf flanks. Orientation follows the majority on
+that backbone, and the coordinate is its majority-strand weighted median.
+Remaining short paths are ordered by the leaf sequence with the most
+single-copy evidence, then its weighted median coordinate, then path ID.
+During initial bottom-up assembly, they form separate unplaced sequences capped at 5,000,000 bases including
+the ten-base scaffold gaps. Confirmed terminal ends close a bin. Longer
+unplaced paths remain independent. Set `RAMAX_HAL_MERGE_SHORT_UNPLACED=0`
+to reproduce the preceding strict layout.
+
 For a path-cover-only ablation, set `RAMAX_HAL_SKELETON_SCAFFOLDING=0`.
 
 This HAL naming policy does not change MAF source names. Existing HAL files are
